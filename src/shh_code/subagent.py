@@ -1,0 +1,941 @@
+"""Sub-agents behind the Agent tool: a fresh agent with its own history works on one task and reports back.
+
+The main agent can hand a self-contained task to an "explore" sub-agent (read-only and pure tools:
+Read, Glob, Grep, LS, FileInfo, Diff, Data, Git, Calc, DateTime, Encode, RegexTest) or a "general" one (every tool
+except Agent, so sub-agents never start sub-agents). Each sub-agent runs in its own thread with its own message
+history, and its final reply becomes the result of the parent's tool call. Several Agent calls in one reply run at
+the same time.
+
+Nothing about trust changes. Sub-agents send their requests through the parent's backend, so they use
+the session that was already attested (and, on Tinfoil, the TLS pin to the attested key) and every
+reply goes through exactly the same checks as the parent's. A sub-agent whose reply fails verification
+raises the VerificationError instead of handling it; the batch is cancelled and the parent ends the turn
+the way it does for its own replies (reply discarded, session dropped, re-attestation before the next
+request). Tool calls only run after their reply has been verified, as in the parent.
+
+The terminal stays with the main thread. Workers report progress to a shared status board (one status
+row per running sub-agent) and hand permission prompts and notes to the main thread, which asks
+them one at a time while it waits for the batch. At most MAX_PARALLEL sub-agents run at once (the pinned
+client's connection limit); the rest queue. Ctrl-C, or a verification failure in one sub-agent, stops
+them all: in-flight responses are cut off at the socket, running commands are killed, and the main
+thread waits a bounded time for the threads to finish. A denied call stops them too, the moment it is
+denied: nothing more is asked, responses are cut off, and commands the user had already approved run to
+the end (as after a denial in the main agent) but their results are not used.
+"""
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from typing import cast
+
+from .activity import WEB, web_label
+from .agent import (
+    BASE_TOOLS,
+    MAX_DEPTH,
+    MAX_REPORT_CHARS,
+    NO_NESTING,
+    Agent,
+    ProtectedRecord,
+    TurnResult,
+    max_tokens_problem,
+    short_todo,
+)
+from .backends.base import (
+    AGENTS,
+    ATTEST,
+    IDLE,
+    THINK,
+    TOOL,
+    WRITE,
+    Backend,
+    BackendError,
+    ProviderRefusal,
+    VerificationError,
+)
+from .backends.sampling import EFFORT_NOTES, check_sampling, reasoning_params
+from .banner import check_tone
+from .batchbox import bar, call_marker
+from .permissions import GATED_TOOLS, USER_DENIED, Decision, Permissions
+from .status import LABELS, MODEL_PHASES, Row
+from .timing import fmt_secs
+from .tlspin import MAX_CONNECTIONS
+from .toolcalls import ToolCall
+from .tools import AGENT_TOOL_NAME, MAX_BASH_TIMEOUT, SUBAGENT_TYPES, Tool, cut_summary, cut_value, kill_commands
+from .ui import UI
+from .usage import context_window
+
+EXPLORE_TOOLS = ("Read", "Glob", "Grep", "Calc", "DateTime", "LS", "FileInfo", "Diff", "Data", "Encode",
+                 "RegexTest", "Git")
+CANCEL_GRACE = 5.0  # seconds to wait for sub-agents to stop after Ctrl-C or a verification failure
+MAX_PARALLEL = MAX_CONNECTIONS
+POLL = 0.1
+
+ROLE = """
+# Your role: {kind} sub-agent
+Another agent (the parent) gave you the task in the next message. You cannot see its conversation, and \
+the user does not see your messages: only your final reply goes back to the parent, as the result of \
+its tool call. {access}
+Do the task with your tools. Then end with a concise final report in plain text, without a tool call: what \
+you found or did, with file paths and line numbers where they help. Keep the report under about {budget} \
+characters: it is the only thing the parent sees. If the user denies one of your tool calls, you are stopped \
+at once and the parent is told; never work around a denial.
+"""
+ACCESS = {
+    "explore": "You are read-only: you can read, search, list, diff and query files, run read-only git and use "
+               "Calc, DateTime, Encode and RegexTest, but you cannot change files or run shell commands.",
+    "general": "You can read, search and change files and run commands; Write, Edit, MultiEdit and Bash ask the "
+               "user first. You cannot start sub-agents yourself.",
+}
+# a general sub-agent of a session without Bash (--sealed where no OS sandbox can start)
+ACCESS_NO_BASH = ("You can read, search and change files; Write, Edit and MultiEdit ask the user first. Bash is not "
+                  "available in this session, so you cannot run shell commands. You cannot start sub-agents yourself.")
+
+
+def tools_for(kind: str) -> dict[str, Tool]:
+    """The tools a sub-agent of this kind gets. Never includes Agent."""
+    if kind == "explore":
+        return {n: BASE_TOOLS[n] for n in EXPLORE_TOOLS}
+    return {n: t for n, t in BASE_TOOLS.items() if n != AGENT_TOOL_NAME}
+
+
+def cap_report(text: str, label: str, limit: int = MAX_REPORT_CHARS) -> str:
+    """The report as the parent's tool result: cut at `limit`, saying how to read the rest (the parent keeps
+    the full text, see Agent.keep_report)."""
+    if len(text) <= limit:
+        return text
+    return (f"{text[:limit]}\n\n[report truncated at {limit} of {len(text)} chars; full text saved; call "
+            f'AgentResult(id="{label}", offset={limit}) to read more]')
+
+
+# ---------------------------------------------------------------- plumbing between threads
+
+class MainThread:
+    """Work the workers hand to the main thread: permission prompts (answered) and notes (fire and forget)."""
+
+    def __init__(self, cancel: threading.Event) -> None:
+        self.cancel = cancel
+        self.ident = threading.get_ident()
+        self._q: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self.closed = False  # set once the batch is over and nothing drains the queue any more
+
+    def post(self, fn: Callable[[], object], *, urgent: bool = False) -> None:
+        """Run fn on the main thread. Once the batch is closed, an urgent fn (a protected-change alarm from a
+        sub-agent that outlived the batch) runs right away on the caller's thread, and anything else is dropped."""
+        if threading.get_ident() == self.ident:
+            fn()
+            return
+        with self._lock:
+            if not self.closed:
+                self._q.put((fn, None, None))
+                return
+        if urgent:
+            fn()
+
+    def call(self, fn: Callable[[], object], default):
+        """Run fn on the main thread and return its result; `default` if the batch is cancelled first."""
+        if threading.get_ident() == self.ident:
+            return fn()
+        box = [default]
+        done = threading.Event()
+        self._q.put((fn, done, box))
+        while not done.wait(POLL):
+            if self.cancel.is_set():
+                # fn itself may have cancelled the batch (a denial) and be about to hand back its answer
+                return box[0] if done.wait(POLL) else default
+        return box[0]
+
+    def serve(self, timeout: float = POLL) -> None:
+        try:
+            fn, done, box = self._q.get(timeout=timeout)
+        except queue.Empty:
+            return
+        try:
+            if done is None or not self.cancel.is_set():
+                result = fn()
+                if box is not None:
+                    box[0] = result
+        finally:
+            if done is not None:
+                done.set()
+
+    def drain(self) -> None:
+        while not self._q.empty():
+            self.serve(0)
+
+    def close(self) -> None:
+        """The batch is over: show what was posted so far; later urgent posts go straight to the screen."""
+        from .recorder import _defer_sigint
+
+        with self._lock:
+            self.closed = True
+        with _defer_sigint():  # a second Ctrl-C waits until every queued line (an alarm above all) is shown
+            self.drain()
+
+
+class StatusBoard:
+    """Every running sub-agent's phase: one row each in the status block (status.Row), and the rows joined into one
+    AGENTS label for the plain --verbose line.
+
+    Each row carries its own sub-agent's backend (set_backend), so what the row may claim (the sealed animation)
+    is decided from that sub-agent's attested session, never from the parent's."""
+
+    def __init__(self, ui) -> None:
+        self.ui = ui
+        self.lock = threading.Lock()
+        self.rows: dict[str, Row] = {}
+        self.backends: dict[str, object] = {}  # label -> the backend that sub-agent's requests go through
+        self.todos: dict[str, Callable[[], str | None]] = {}  # label -> its agent's in-progress todo
+        self._snapshot: tuple[Row, ...] = ()
+        self._shown = ""
+        self._closed = False  # after the batch: a straggler cancelled by Ctrl-C must not redraw the line
+        self.status = getattr(ui, "status", None)
+        self._clock = getattr(self.status, "_clock", time.monotonic)
+        if self.status is not None and hasattr(self.status, "rows"):
+            self.status.rows = self.snapshot
+
+    def snapshot(self) -> tuple[Row, ...]:
+        """The rows as last updated; read by the status line's thread without taking this board's lock."""
+        return self._snapshot
+
+    def update(self, label: str, phase: str, detail: str = "", count: int | None = None) -> None:
+        with self.lock:
+            if self._closed or label not in self.rows:
+                return
+            old = self.rows[label]
+            todo = short_todo(self.todos[label](), 30) if label in self.todos else ""
+            # a reply's phases (sending … verifying) count on from its start, as on the main line
+            same = old.phase == phase or (old.phase in MODEL_PHASES and phase in MODEL_PHASES)
+            self.rows[label] = Row(label, phase, phrase(phase, detail) + (f" {todo}" if todo else ""), detail, count,
+                                   old.started if same else self._clock(), self.backends.get(label), todo, old.model)
+            self._show()
+
+    def add(self, label: str, text: str = "Starting…", model: str = "") -> None:
+        """A row for sub-agent `label`; `model` ("deepseek-v4-1-flash", maybe "· low" after it) is shown next to
+        the label, as far as the terminal's width allows (status.StatusLine._row)."""
+        with self.lock:
+            self.rows[label] = Row(label, IDLE, text, started=self._clock(), backend=self.backends.get(label),
+                                   model=model)
+            self._show()
+
+    def set_backend(self, label: str, backend) -> None:
+        """The backend this sub-agent now uses (None while its own model's enclave is being attested)."""
+        with self.lock:
+            self.backends[label] = backend
+            if label in self.rows:
+                self.rows[label] = replace(self.rows[label], backend=backend)
+                self._show()
+
+    def track_todos(self, label: str, current: Callable[[], str | None]) -> None:
+        with self.lock:
+            self.todos[label] = current
+
+    def remove(self, label: str) -> None:
+        with self.lock:
+            self.rows.pop(label, None)
+            self.todos.pop(label, None)
+            self.backends.pop(label, None)
+            self._show()
+
+    def close(self) -> None:
+        with self.lock:
+            self.rows.clear()
+            self._show()
+            self._closed = True
+            if self.status is not None and getattr(self.status, "rows", None) == self.snapshot:
+                self.status.rows = None
+
+    def _show(self) -> None:
+        self._snapshot = tuple(self.rows.values())
+        n = len(self.rows)
+        line = (" · ".join(f"[{' · '.join(filter(None, (k, v.model)))}] {v.text}" for k, v in self.rows.items())
+                + (f" ({n} agents)" if n > 1 else ""))
+        if line == self._shown:
+            return
+        self._shown = line
+        self.ui.set_status(AGENTS, line) if n else self.ui.set_status(IDLE)
+
+
+def phrase(phase: str, detail: str = "") -> str:
+    """Short per-agent text for the shared line (no sizes or hosts: there is room for several agents)."""
+    if phase == TOOL:
+        return f"Running {detail or 'tool'}"
+    if phase == THINK:
+        return "Thinking…"
+    if phase == WRITE:
+        return "Writing…"
+    if phase == IDLE:
+        return "Working…"
+    if phase == WEB:
+        return web_label(detail) + "…"
+    return LABELS.get(phase, phase) + "…"
+
+
+class SubUI:
+    """The UI a sub-agent's loop talks to: progress goes to the board, its text is not shown.
+
+    With --verbose, each tool call and each verified reply becomes one line on stderr."""
+
+    def __init__(self, parent_ui, board: StatusBoard, main: MainThread, label: str, verbose: bool,
+                 key: str | None = None) -> None:
+        self.parent = parent_ui
+        self.status = parent_ui.status
+        self.board = board
+        self.main = main
+        self.label = label  # how its --verbose lines are tagged: "explore#1 · deepseek-v4-1-flash"
+        self.key = key or label  # its row on the board: "explore#1"
+        self.verbose = verbose
+        self.last_error = ""
+        self.box_prefix = ""  # the sub-agent's own batch (batchbox.py): its lines carry their own bar after the tag
+        self.utf8 = getattr(parent_ui, "utf8", False) is True  # box-drawing characters, like the parent's box
+        self.alarms: list = []  # the protected changes its Bash calls made (sandbox.ProtectedChange), for the parent
+
+    def set_status(self, phase: str, detail: str = "", count: int | None = None) -> None:
+        self.board.update(self.key, phase, detail, count)
+
+    def note(self, text: str) -> None:
+        if self.verbose:
+            # formatted here, on the sub-agent's thread: the bar is the one of this sub-agent's batch at this moment
+            line = f"  [{self.label}] {self.box_prefix}{text}"
+            self.main.post(lambda: self.parent.note(line))
+
+    def open_box(self, text: str) -> None:
+        """A batch of this sub-agent's calls, on its --verbose lines: tagged like them, its calls behind a bar of
+        their own (inside the parent's bar when the Agent call is part of the parent's batch)."""
+        self.box_prefix = ""
+        self.note(text)
+        self.box_prefix = bar(self.utf8)
+
+    def close_box(self, text: str) -> None:
+        self.box_prefix = ""
+        self.note(text)
+
+    def tool(self, text: str) -> None:
+        self.note(f"{call_marker(self.utf8) if self.box_prefix else '●'} {text}")
+
+    def warn(self, text: str) -> None:
+        if self.main.cancel.is_set():
+            return  # the batch is stopping (Esc, Ctrl-C, a denial): the parent's one notice says so
+        self.note(text.strip())
+
+    def protected_changes(self, changes: list) -> None:
+        """The protected changes one of its Bash calls made, as data (Agent._protected_report): kept in `alarms`,
+        which the parent's record of this Agent call shares, so the parent's model hears of them whatever the
+        sub-agent's report says and however the batch ends."""
+        self.alarms.extend(changes)
+
+    def alarm(self, text: str) -> None:
+        """A security warning line (a command changed a git hook or a shell startup file): always shown, tagged,
+        with or without --verbose, even when the batch is stopping and also after it is over (a command killed
+        late by _halt)."""
+        line = f"  [{self.label}] {text.strip()}"
+        self.main.post(lambda: self.parent.warn(line), urgent=True)
+
+    def error(self, text: str) -> None:
+        self.last_error = text.strip()
+        if self.main.cancel.is_set():
+            return  # the batch is stopping: its one message says why, not each sub-agent's fallout
+        self.note(self.last_error)
+
+    def write(self, text: str, *styles: str) -> None:
+        pass
+
+    def line(self, text: str = "", *styles: str) -> None:
+        pass
+
+    def reply(self, text: str) -> None:
+        pass
+
+    def end_reply(self) -> None:
+        pass
+
+    def discard_reply(self) -> int:
+        return 0
+
+    def flush_reply_plain(self) -> None:
+        pass
+
+    info = success = line
+
+    def ensure_newline(self) -> None:
+        pass
+
+
+class LabelledPermissions:
+    """The parent's Permissions, asked on the main thread with the sub-agent's label in the question.
+
+    Ctrl-C at the prompt behaves as it does for the main agent: it cancels the whole turn. The interrupt
+    is raised on the main thread (which stops every sub-agent of the batch) and the asking sub-agent sees
+    a KeyboardInterrupt too, never a denial.
+
+    A denial stops the batch right there, still on the main thread: `batch` records it and is cancelled
+    before any other question is taken, so a sibling's queued or later gated call is never asked or run
+    (not even one the user allowed "always")."""
+
+    def __init__(self, inner: Permissions, label: str, ui, main: MainThread, batch: Batch | None = None) -> None:
+        self.inner = inner
+        self.label = label
+        self.ui = ui
+        self.main = main
+        self.batch = batch
+
+    @property
+    def interactive(self) -> bool:
+        return self.inner.interactive
+
+    @property
+    def scope(self):
+        """The parent's allowed directories: a sub-agent can only widen them through the user's own answer."""
+        return self.inner.scope
+
+    @property
+    def auto(self) -> bool:
+        """The parent's auto mode as it is now: /auto during the batch applies to sub-agents' next calls too."""
+        return self.inner.auto
+
+    def auto_covers_bash(self) -> bool:
+        return self.inner.auto_covers_bash()
+
+    @property
+    def bash_sandbox(self):
+        """The parent's Bash sandbox settings: the same for every sub-agent, changed only by the user."""
+        return self.inner.bash_sandbox
+
+    def ask_path(self, tool: str, verb: str, real, directory) -> Decision:
+        """Permissions.ask_path on the main thread, labelled, like check()."""
+        def ask() -> Decision:
+            with self.inner.lock, self.ui.status.paused():
+                self.ui.ensure_newline()
+                decision = self.inner.ask_path(tool, verb, real, directory, asker=self.label)
+            if not decision.allowed and self.batch is not None:
+                self.batch.denied = self.batch.denied or (
+                    self.label, (tool, cut_value(real), decision.reason == USER_DENIED))
+                self.batch.cancel.set()
+            return decision
+
+        decision = self.main.call(ask, None)
+        if decision is None:
+            raise KeyboardInterrupt
+        return decision
+
+    def check(self, tool: str, summary: str, detail: str = "", **kw) -> Decision:
+        if tool not in GATED_TOOLS:
+            return self.inner.check(tool, summary, detail, **kw)
+
+        def ask() -> Decision:
+            with self.inner.lock, self.ui.status.paused():
+                self.ui.ensure_newline()
+                decision = self.inner.check(tool, f"[{self.label}] {summary}", detail, asker=self.label, **kw)
+            if not decision.allowed and self.batch is not None:
+                # the cut, one-line form, as the main agent records its own denials (summary is the full one)
+                self.batch.denied = self.batch.denied or (
+                    self.label, (tool, cut_summary(summary), decision.reason == USER_DENIED))
+                self.batch.cancel.set()
+            return decision
+
+        decision = self.main.call(ask, None)
+        if decision is None:  # Ctrl-C at the prompt, or the batch was stopped before it was asked
+            raise KeyboardInterrupt
+        return decision
+
+    def ask(self, scope: str, detail: str, question: str, *, always_ok: bool = True,
+            no_terminal: str = "", denial: bool = True) -> Decision:
+        """Permissions.ask (the web tools' and Bash's own questions) on the main thread, labelled, like check().
+        denial=False: a no is not a denied call (agent.Agent._settle_created's "Keep it?"), so the batch goes on."""
+        def ask() -> Decision:
+            with self.inner.lock, self.ui.status.paused():
+                self.ui.ensure_newline()
+                decision = self.inner.ask(scope, f"[{self.label}] {detail}", question, always_ok=always_ok,
+                                          no_terminal=no_terminal)
+            if denial and not decision.allowed and self.batch is not None:
+                self.batch.denied = self.batch.denied or (
+                    self.label, (scope, detail.splitlines()[0] if detail else scope, decision.reason == USER_DENIED))
+                self.batch.cancel.set()
+            return decision
+
+        decision = self.main.call(ask, None)
+        if decision is None:
+            raise KeyboardInterrupt
+        return decision
+
+
+# ---------------------------------------------------------------- the sub-agent and the runner
+
+class SubAgent(Agent):
+    """`settings`: what the parent chose for this sub-agent (model, effort, temperature, top_p, max_tokens);
+    `backend`: the attested backend for that model (default: the parent's)."""
+
+    def __init__(self, parent: Agent, kind: str, label: str, ui: SubUI, main: MainThread,
+                 cancel: threading.Event, *, backend: Backend | None = None, settings: dict | None = None,
+                 batch: Batch | None = None) -> None:
+        settings = settings or {}
+        backend = backend or parent.backend
+        # LabelledPermissions and SubUI are duck-typed stand-ins for Permissions and UI
+        super().__init__(backend, cast(Permissions, LabelledPermissions(parent.permissions, label, parent.ui, main,
+                                                                        batch)), cast(UI, ui),
+                         cwd=parent.cwd, tools=tools_for(kind),
+                         max_tokens=settings.get("max_tokens") or parent.max_tokens,
+                         signing_address=parent.signing_address, max_iterations=parent.max_agent_turns,
+                         max_repairs=parent.max_repairs, depth=1, usage=parent.usage,
+                         project_instructions=parent.project_instructions,
+                         effort=settings.get("effort", parent.effort), compact_threshold=parent.compact_threshold,
+                         memory=parent.memory, web=parent.web,
+                         # the same startup instructions; what it loads on the way stays in its own context
+                         lazy_instructions=parent.lazy_instructions)
+        self.sessions = parent.sessions
+        model = settings.get("model")
+        if model and model != parent.model:
+            self._model = model
+            report = getattr(backend, "last_report", None)
+            self.signing_address = getattr(report, "signing_address", "") or self.signing_address
+            window = parent.sessions.context_length(model) if parent.sessions is not None else None
+            self.window = window or context_window(model)[0]
+        else:
+            self._model = parent.model
+            self.window = parent.window
+        self.temperature = settings.get("temperature", parent.temperature)
+        self.top_p = settings.get("top_p", parent.top_p)
+        self.kind = kind
+        self.label = label
+        self.verification_log = parent.verification_log  # the parent's turn audit counts these replies too
+        self.web_log = parent.web_log  # and lists their web calls
+        self.instructions_log = parent.instructions_log  # and the instruction files they loaded
+        self.parent_agent = parent  # a web result here taints the parent's conversation
+        self.cancel = cancel
+        self.raise_verification = True  # a failed reply ends the parent's whole turn
+        self.verified_lines: list[str] = []
+        access = ACCESS_NO_BASH if kind == "general" and "Bash" not in self.tools else ACCESS[kind]
+        self.history[0]["content"] += ROLE.format(kind=kind, access=access, budget=f"{MAX_REPORT_CHARS:,}")
+        if "TodoWrite" in self.tools:
+            parent.keep_sub_todos(label, self.todos)  # /todos shows it, also after the sub-agent finished
+            board = getattr(ui, "board", None)
+            if board is not None:
+                board.track_todos(getattr(ui, "key", label), self.todos.current)
+
+    def _instructions_note(self, text: str) -> None:
+        """Shown on the main screen whatever --verbose says, tagged with the sub-agent's label."""
+        ui = cast(SubUI, self.ui)
+        line = f"  [{self.label}] {text}"
+        ui.main.post(lambda: ui.parent.info(line))
+
+    def _verified(self, line: str) -> None:
+        self.responses_verified += 1
+        self.verified_lines.append(line)
+        self.ui.note(f"reply {self.responses_verified} {line}")
+
+
+@dataclass
+class Job:
+    call: ToolCall
+    kind: str
+    label: str
+    description: str
+    prompt: str
+    settings: dict = field(default_factory=dict)  # model, effort, temperature, top_p, max_tokens if given
+    model: str = ""  # the model it runs on: the one in settings, else the parent's
+    note: str = ""  # e.g. "glm-5-3 can't turn reasoning off; using low", put above the report
+    status: str = "error"
+    text: str = "the sub-agent did not finish"
+    error: BaseException | None = None
+    started: float = 0.0
+    alarms: list = field(default_factory=list)  # the protected changes its Bash calls made (SubUI.protected_changes)
+
+    @property
+    def runs_on(self) -> str:
+        """'deepseek-v4-1-flash · low': the short id of the model it runs on (chosen or inherited), and the effort
+        when the parent chose one."""
+        effort = self.settings.get("effort")
+        return " · ".join(filter(None, [short_model(self.model), str(effort) if effort else ""]))
+
+    @property
+    def display(self) -> str:
+        """'explore#1 · deepseek-v4-1-flash · low': its label and runs_on."""
+        return " · ".join(filter(None, [self.label, self.runs_on]))
+
+    @property
+    def chosen(self) -> str:
+        """'deepseek-v4-1-flash · low': only the model and effort the parent chose ("" for neither)."""
+        return " · ".join(str(self.settings[k]) for k in ("model", "effort") if self.settings.get(k))
+
+
+def short_model(model: str | None) -> str:
+    """A model id as the UI shows it: without a vendor or path prefix ("org/name" -> "name")."""
+    return (model or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+SETTINGS = ("model", "effort", "temperature", "top_p", "max_tokens")
+
+
+def check_args(args: dict) -> tuple[str, str, str, str]:
+    """(kind, description, prompt, error)."""
+    kind = args.get("subagent_type") or "general"
+    desc, prompt = args.get("description"), args.get("prompt")
+    if not isinstance(kind, str) or kind not in SUBAGENT_TYPES:
+        return "", "", "", f"subagent_type must be one of {', '.join(SUBAGENT_TYPES)}"
+    if not isinstance(prompt, str) or not prompt.strip():
+        return "", "", "", "a non-empty 'prompt' string is required"
+    if desc is not None and not isinstance(desc, str):
+        return "", "", "", "'description' must be a string"
+    desc = " ".join((desc or prompt).split())
+    return kind, (desc[:57] + "...") if len(desc) > 60 else desc, prompt, ""
+
+
+def check_settings(parent: Agent, args: dict) -> tuple[dict, str, str]:
+    """(the model and sampling settings given in an Agent call, error, note). Nothing is started on an error.
+    A max_tokens above the run's --max-tokens is lowered to it first (the note says so), so only what is left
+    is held against the model's limit."""
+    settings = {k: args[k] for k in SETTINGS if args.get(k) is not None}
+    if isinstance(settings.get("effort"), str):
+        settings["effort"] = settings["effort"].lower()
+    model = settings.get("model")
+    if model is not None:
+        if not isinstance(model, str):
+            return {}, "'model' must be a string", ""
+        if parent.sessions is not None:
+            try:
+                allowed = [m.id for m in parent.sessions.list_models()]
+            except Exception as e:  # noqa: BLE001 - reported as the tool's error
+                return {}, f"cannot list the allowed models ({e})", ""
+        else:
+            allowed = [parent.model] if parent.model else []
+        if model not in allowed:
+            return {}, f"model {model!r} is not allowed; use one of: {', '.join(allowed) or '(only your own)'}", ""
+    try:
+        check_sampling(temperature=settings.get("temperature"), top_p=settings.get("top_p"),
+                       max_tokens=settings.get("max_tokens"), effort=settings.get("effort"))
+    except ValueError as e:
+        return {}, str(e), ""
+    capped = _cap_max_tokens(parent, settings)
+    target = model or parent.model
+    max_tokens = settings.get("max_tokens") or parent.max_tokens
+    if target and max_tokens is not None:
+        limit = (parent.sessions.context_length(target) if parent.sessions is not None else None) \
+            or parent.backend.max_tokens_limit(target)
+        problem = max_tokens_problem(max_tokens, limit, target)
+        if problem:
+            if "max_tokens" not in settings:
+                whose = " (the main agent's, inherited)"
+            else:
+                whose = " (the --max-tokens of this run)" if capped else ""
+            return {}, problem + whose, ""
+    return settings, "", capped
+
+
+def _cap_max_tokens(parent: Agent, settings: dict) -> str:
+    """The user's --max-tokens is the most any reply of the run may use, a sub-agent's too: a larger max_tokens
+    in the Agent call is lowered to it. The note saying so ("" when nothing changed)."""
+    asked, ceiling = settings.get("max_tokens"), parent.max_tokens
+    if asked is None or ceiling is None or asked <= ceiling:
+        return ""
+    settings["max_tokens"] = ceiling
+    return f"max_tokens {asked} lowered to {ceiling}, the --max-tokens of this run"
+
+
+def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str]]:
+    """Run the Agent calls of one reply (concurrently) and return {call id: (status, text)}.
+
+    Raises VerificationError if any sub-agent's reply failed verification, ProviderRefusal if the provider
+    refused a sub-agent's request (out of credit, key rejected, rate limited), and KeyboardInterrupt if the
+    user pressed Ctrl-C; in every case all sub-agents have been stopped first. A refusal raised by several
+    sub-agents at once is raised once: the parent's turn shows one message."""
+    if parent.depth >= MAX_DEPTH:  # the loop never gets here for a sub-agent; refuse anyway
+        return {c.id: ("error", NO_NESTING) for c in calls}
+    results: dict[str, tuple[str, str]] = {}
+    jobs: list[Job] = []
+    for call in calls:
+        kind, desc, prompt, err = check_args(call.arguments)
+        settings, bad, capped = check_settings(parent, call.arguments) if not err else ({}, "", "")
+        err = err or bad
+        if err:
+            parent.ui.warn(f"  Agent call not run: {err}")
+            results[call.id] = ("error", err)
+            continue
+        parent._agent_seq += 1
+        target = settings.get("model") or parent.model or ""
+        job = Job(call, kind, f"{kind}#{parent._agent_seq}", desc, prompt, settings, target)
+        # the parent's record of this call shares the job's list: whatever the sub-agent's commands change goes
+        # into the parent's result for it, however the batch ends (Agent._with_warning)
+        parent._protected[call.id] = ProtectedRecord(AGENT_TOOL_NAME, job.alarms, source=job.label)
+        if "effort" in settings:
+            job.note = reasoning_params(target, settings["effort"])[1] or ""
+        elif parent.effort is not None and (target, parent.effort) in EFFORT_NOTES:
+            # an inherited effort the model cannot take (glm-5-3 and "off"): say what it falls back to
+            job.note = EFFORT_NOTES[(target, parent.effort)]
+        job.note = "; ".join(filter(None, [job.note, capped]))
+        jobs.append(job)
+        if job.chosen:
+            parent.usage.set_detail(job.label, job.chosen)
+        parent.ui.tool(f"Agent [{job.display}] {desc}")
+        if job.note:
+            parent.ui.info(f"  [{job.label}] note: {job.note}")
+    if not jobs:
+        return results
+
+    batch = Batch()
+    main = MainThread(batch.cancel)
+    board = StatusBoard(parent.ui)
+    # At most as many sub-agents at once as the pinned client has connections; the rest queue. With
+    # --reattest-every-request each request replaces the session (and its connections), so they take turns.
+    limit = 1 if parent.backend.reattest_every_request else MAX_PARALLEL
+    for i, job in enumerate(jobs):
+        board.add(job.label, "Starting…" if i < limit else "Queued…", job.runs_on)
+    waiting = list(jobs)
+    running: list[threading.Thread] = []
+    try:
+        while (waiting or running) and not batch.cancel.is_set():
+            while waiting and len(running) < limit:
+                job = waiting.pop(0)
+                t = threading.Thread(target=_work, args=(job, parent, board, main, batch), daemon=True,
+                                     name=f"subagent-{job.label}")
+                t.start()
+                parent._agents_started.add(job.call.id)  # one still queued at a Ctrl-C was "not run"
+                batch.threads.append(t)
+                running.append(t)
+            main.serve()
+            running = [t for t in running if t.is_alive()]
+        if batch.cancel.is_set():  # a sub-agent's reply failed verification, a request was refused, or a denial
+            # after a denial, commands the user already approved run to the end, as they do for the main agent
+            _halt(parent, batch, kill=batch.denied is None)
+    except KeyboardInterrupt:
+        batch.user_cancel.set()
+        try:
+            _halt(parent, batch)
+        finally:
+            # also after a second Ctrl-C during the wait: what was posted is shown, and a sub-agent that
+            # finished before the Ctrl-C keeps its report (_interrupted_result); the protected changes of
+            # the others reach the parent's model through its records of their calls anyway
+            try:
+                main.close()
+            except KeyboardInterrupt:  # one more, held off until the lines were shown: this one goes on anyway
+                pass
+            for job in jobs:
+                if job.status == "ok":
+                    results[job.call.id] = _keep(parent, job)
+            parent._agent_results.update(results)
+        failed = _verification_error(jobs)
+        if failed is not None:  # a forged reply outranks the Ctrl-C: the exit code must say so
+            raise failed from None
+        raise
+    finally:
+        # what the sub-agents posted (a protected-change warning above all) is shown before the batch ends,
+        # also on the way out of an error; a straggler's later alarm goes straight to the screen
+        try:
+            main.close()
+        finally:  # a held Ctrl-C raised out of main.close() still takes the status rows away
+            board.close()
+    failed = _verification_error(jobs)
+    if failed is not None:
+        raise failed
+    refused = _refusal(jobs)
+    if refused is not None:
+        raise refused
+    if batch.denied is not None:  # the parent's turn ends too: Agent._run_*_turn skip the rest of the reply
+        label, parent._denial = batch.denied
+        parent.ui.warn(f"  [{label}] {_on_screen(next(j.text for j in jobs if j.label == label))}")
+        for job in jobs:
+            if job.label != label and job.status != "ok":
+                job.status, job.text = "error", f"stopped: {parent._denial_phrase()} in {label}"
+    for job in jobs:
+        results[job.call.id] = _keep(parent, job)
+    return results
+
+
+def _keep(parent: Agent, job: Job) -> tuple[str, str]:
+    """Keep a sub-agent's report (for AgentResult and the turn's record); returns its call's result."""
+    parent.keep_report(job.label, job.text)
+    used = parent.usage.session(job.label)
+    parent.subagent_reports.append({
+        "label": job.label, "kind": job.kind, **{k: job.settings[k] for k in ("model", "effort") if k in job.settings},
+        "description": job.description, "status": job.status,
+        "report": job.text, "tokens_in": used.prompt, "tokens_out": used.completion})
+    header = f"[note: {job.note}]\n\n" if job.note else ""
+    return job.status, header + cap_report(job.text, job.label)
+
+
+@dataclass
+class Batch:
+    cancel: threading.Event = field(default_factory=threading.Event)       # stop every sub-agent
+    user_cancel: threading.Event = field(default_factory=threading.Event)  # ... because of Ctrl-C
+    threads: list[threading.Thread] = field(default_factory=list)
+    backends: list[Backend] = field(default_factory=list)  # other models' backends the sub-agents use
+    # (label, (tool, summary, by the user)) of the sub-agent whose tool call was denied: the batch stops
+    denied: tuple[str, tuple[str, str, bool]] | None = None
+
+
+def _halt(parent: Agent, batch: Batch, *, kill: bool = True) -> None:
+    """Stop every sub-agent: cut its in-flight response, kill its running command, wait a bounded time.
+    kill=False (after a denial): running commands are not killed but waited for (at most as long as a command
+    may run, then they are killed after all); their results are not used. Ctrl-C during that wait raises
+    KeyboardInterrupt, and the caller halts again with kill=True."""
+    batch.cancel.set()
+    idents = {t.ident for t in batch.threads if t.ident is not None}
+    for backend in [parent.backend, *batch.backends]:
+        backend.abort_requests(batch.threads)  # thread objects: a dead thread's ident may belong to another
+    if not kill:
+        if any(t.is_alive() for t in batch.threads):
+            parent.ui.info("  Waiting for approved commands to finish; Ctrl-C kills them.")
+        deadline = time.monotonic() + MAX_BASH_TIMEOUT + CANCEL_GRACE  # no command may run longer than that
+        for t in batch.threads:
+            while t.is_alive() and time.monotonic() < deadline:
+                t.join(POLL)
+        if not any(t.is_alive() for t in batch.threads):
+            return
+    kill_commands(idents)
+    deadline = time.monotonic() + CANCEL_GRACE
+    for t in batch.threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+
+
+def _verification_error(jobs: list[Job]) -> VerificationError | None:
+    return next((j.error for j in jobs if isinstance(j.error, VerificationError)), None)
+
+
+def _refusal(jobs: list[Job]) -> ProviderRefusal | None:
+    """The first provider refusal of the batch (the others, usually the same one, are not shown)."""
+    return next((j.error for j in jobs if isinstance(j.error, ProviderRefusal)), None)
+
+
+def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: Batch) -> None:
+    backend = parent.backend
+    cancel = batch.cancel
+    ui = SubUI(parent.ui, board, main, job.display, parent.verbose, key=job.label)
+    ui.alarms = job.alarms
+    board.set_backend(job.label, None)  # no claim about an enclave until it is known which one it talks to
+    backend.bind_thread_status(ui.set_status)
+
+    def note(text: str) -> None:  # a skipped enclave host: one dim line on the main thread, tagged
+        main.post(lambda: parent.ui.note(f"[{job.display}] {text}"))
+
+    backend.bind_thread_note(note)
+    job.started = time.monotonic()
+    sub = None
+    try:
+        if cancel.is_set():
+            job.status, job.text = "error", "not run: the sub-agents were cancelled"
+            return
+        model = job.settings.get("model")
+        if model and model != parent.model:
+            if parent.sessions is None:  # check_settings only lets the parent's own model through then
+                raise BackendError(f"no session pool to attest {model}")
+            ui.set_status(ATTEST, model)
+            try:
+                # attests the enclave the first time in this run, reporting progress to this sub-agent's
+                # status; that attestation is shown and recorded
+                backend = parent.sessions.backend_for(model, on_new=lambda r: _attested(parent, job, main, r),
+                                                      on_status=ui.set_status, on_note=note)
+            except BackendError as e:
+                job.status, job.text = "error", f"could not start a sub-agent on {model}: {e}"
+                return
+            batch.backends.append(backend)
+            backend.bind_thread_status(ui.set_status)
+            backend.bind_thread_note(note)
+            # a re-attestation during the turn (after a dropped session, or with --reattest-every-request)
+            # is recorded too, since the turn's audit only reads the main backend's latest attestation
+            backend.bind_thread_attested(lambda r: _attested(parent, job, main, r, again=True))
+        board.set_backend(job.label, backend)  # the row's claims come from this backend's own session
+        sub = SubAgent(parent, job.kind, job.label, ui, main, cancel, backend=backend, settings=job.settings,
+                       batch=batch)
+        result = sub.run_turn(job.prompt)
+        job.status, job.text = _outcome(result, sub, ui)
+        if result.status == "denied" and sub._denial is not None:
+            batch.denied = batch.denied or (job.label, sub._denial)
+            cancel.set()  # a denial ends the parent's turn: stop the siblings too
+    except VerificationError as e:
+        cancel.set()  # SubAgent already did this before unwinding; the whole turn ends
+        job.status, job.text = "error", f"verification failed: {e}"
+        if not batch.user_cancel.is_set():  # after Ctrl-C cut the connection, a broken reply is expected
+            job.error = e
+    except ProviderRefusal as e:
+        cancel.set()  # out of credit, key rejected, rate limited: every sub-agent and the parent's turn stop
+        job.status, job.text = "error", f"stopped: the provider refused the request ({e.kind})"
+        if not batch.user_cancel.is_set():
+            job.error = e
+    except Exception as e:  # noqa: BLE001 - a bug in one sub-agent should not take the others down
+        job.status, job.text = "error", f"the sub-agent crashed ({type(e).__name__}: {e})"
+        if not cancel.is_set():
+            job.error = e
+    finally:
+        backend.bind_thread_status(None)
+        backend.bind_thread_note(None)
+        backend.bind_thread_attested(None)
+        parent.backend.bind_thread_status(None)
+        parent.backend.bind_thread_note(None)
+        board.remove(job.label)
+        if job.error is None and not cancel.is_set():
+            main.post(lambda: _show_done(parent, job, sub))
+
+
+def _attested(parent: Agent, job: Job, main: MainThread, report, *, again: bool = False) -> None:
+    """A sub-agent's model was attested (for the first time in this run, or again=True: once more during the
+    sub-agent's run): record it for the turn's audit and show a one-line summary (every check with --verbose)
+    on the main thread. With --reattest-every-request the repeats are recorded but only shown with --verbose."""
+    from .recorder import attestation_facts
+
+    facts = attestation_facts(report)
+    parent.attested_log.append({**facts, "for": job.label})
+    if again and parent.backend.reattest_every_request and not parent.verbose:
+        return
+    bits = [str(facts[k]) for k in ("platform",) if facts.get(k)]
+    if facts.get("gpus") is not None:
+        bits.append(f"{facts['gpus']} GPU{'' if facts['gpus'] == 1 else 's'}")
+    bits += [f"{name} {facts[k]}" for k, name in (("release", "release"), ("enclave_host", "host")) if facts.get(k)]
+    line = (f"✓ {'re-' if again else ''}attested {report.model}" + (f" ({', '.join(bits)})" if bits else "")
+            + f" for {job.label}")
+
+    if facts.get("withdrawn"):  # a withdrawn release the user chose to keep: yellow, with the detail
+        line += f" · withdrawn release: {facts['withdrawn']}"
+    elif facts.get("release_grace"):  # an older release still listed: fully verified, noted in the dim line
+        line += f" · {facts['release_grace']}"
+
+    def show() -> None:
+        if facts.get("withdrawn"):
+            parent.ui.line(f"  {line}", "yellow")
+        else:
+            parent.ui.info(f"  {line}")
+        if parent.verbose:
+            for c in report.checks:
+                text = c.name + (f": {c.detail}" if c.detail else "")
+                parent.ui.check(c.ok, text, tone=check_tone(c))
+
+    main.post(show)
+
+
+def _outcome(result: TurnResult, sub: SubAgent, ui: SubUI) -> tuple[str, str]:
+    if result.status == "done":
+        return "ok", result.text.strip() or "(the sub-agent finished without a report)"
+    if result.status == "denied":
+        return "denied", f"stopped: {sub._denial_phrase()} ({sub._denial[1] if sub._denial else result.tool})"
+    if result.status == "max_iterations":
+        return "error", (f"stopped at turn limit: the sub-agent used all {sub.max_iterations} turns "
+                         f"without finishing. Its last message:\n{result.text.strip() or '(none)'}")
+    if result.status == "cancelled":
+        return "error", "cancelled before the sub-agent finished"
+    if result.status == "malformed":
+        return "error", "the sub-agent kept sending tool calls that could not be parsed and was stopped"
+    return "error", f"the sub-agent stopped: {ui.last_error or result.status}"
+
+
+def _on_screen(text: str) -> str:
+    """A sub-agent's result as the user sees it: the model reads "stopped: the user denied Write", the user
+    "stopped: you denied Write"."""
+    if not text.startswith("stopped: the user denied "):
+        return text
+    return "stopped: you denied " + text[len("stopped: the user denied "):]
+
+
+def _show_done(parent: Agent, job: Job, sub: SubAgent | None) -> None:
+    # how many replies this sub-agent got through, from the turn's verification log (each one strictly verified
+    # on whichever backend it ran, or the turn would have stopped)
+    entries = [e for e in list(parent.verification_log) if e.get("agent") == job.label]
+    n = len(entries)
+    replies = f"{n} repl{'y' if n == 1 else 'ies'}"
+    if n:  # no clause for a sub-agent that got no reply through
+        replies += ", each verified ✓ (strict)"
+    state = "finished" if job.status == "ok" else "stopped"
+    used = parent.usage.session(job.label)
+    tokens = f" · {used.summary('').strip()}" if used.requests else ""
+    parent.ui.info(f"  [{job.display}] {state} in {fmt_secs(time.monotonic() - job.started)} · {replies}{tokens}")
+    parent._show_result(job.status == "ok", _on_screen(job.text))

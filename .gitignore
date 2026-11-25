@@ -1,0 +1,23 @@
+*_API_KEY
+cache_secret
+*.key
+.env
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+.tox/
+.coverage
+htmlcov/
+.cache/
+# shh's own data directory, should shh be run with HOME at the checkout
+/.shh/
+.pytest_cache/
+build/
+dist/
+.DS_Store
+.mypy_cache/
+.ruff_cache/
+# the demo lives outside this repository
+demo/

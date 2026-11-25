@@ -1,0 +1,11 @@
+{
+ "keys": [
+  {
+   "kty": "EC",
+   "crv": "P-384",
+   "kid": "nv-eat-kid-prod-20261006140122252-c9148c75-ec3b-4c2e-b802-9f175348f752",
+   "x": "PT0B_haitTc5MxMb6KFTGc11opEVKQojOxG577Ucz4AQsf-ZnPKq7cAQmOzyso2F",
+   "y": "VzzlWwSsFcErOa8cZZw7Ok9MZd2_QyBSAlGaka9GMvKz0igHkIfeOKyyLWj2Jwnw"
+  }
+ ]
+}

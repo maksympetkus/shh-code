@@ -1,0 +1,163 @@
+[build-system]
+requires = ["setuptools>=77"]  # 77: PEP 639 license expression and license-files
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shh-code"
+dynamic = ["version"]  # from shh_code.__version__ (src/shh_code/__init__.py), see [tool.setuptools.dynamic]
+description = "A small terminal coding agent that only talks to attested, end-to-end encrypted TEE models"
+readme = "README.md"
+# PEP 639: an SPDX expression replaces the License :: classifiers, which setuptools refuses next to it
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+requires-python = ">=3.11"
+keywords = ["coding agent", "confidential computing", "TEE", "attestation", "end-to-end encryption"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Software Development",
+]
+dependencies = [
+    "httpx>=0.27",
+    "cryptography>=42",
+    "pycryptodome>=3.20",
+    "dcap-qvl>=0.6.5",
+    "httpcore>=1.0",
+    "pyhpke>=0.6",
+    "sigstore>=4.5,<5",
+    "rich>=13.7",
+    # the Write/Edit previews' syntax colours (preview.py); rich depends on it too, so nothing new is installed
+    "pygments>=2.13",
+    # the main prompt (ptkinput.py); pure Python, no network code used. Capped at the tested minor:
+    # ptkinput.MenuAbove reads a private attribute
+    "prompt_toolkit>=3.0.43,<3.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/maksympetkus/shh-code"
+Issues = "https://github.com/maksympetkus/shh-code/issues"
+Changelog = "https://github.com/maksympetkus/shh-code/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-timeout>=2.3", "pexpect>=4.9", "pyte>=0.8"]  # the last two only for the PTY prompt test
+# push-to-talk voice mode (shh-code voice); speech runs on this machine only, see voice/__init__.py
+# lint and type checks: ruff check . && mypy (both configured below)
+dev = ["shh-code[test]", "ruff>=0.17,<0.18", "mypy>=2.4,<3", "setuptools>=77"]  # setuptools: the packaging test
+# kokoro-onnx brings phonemizer and espeakng-loader, whose wheels carry the espeak-ng library and data (macOS
+# arm64/x86_64, Linux x86_64/aarch64), so no system espeak-ng is needed; capped at the tested minor
+voice = ["pywhispercpp>=1.5", "piper-tts>=1.3", "sounddevice>=0.5", "numpy>=2.0.2", "kokoro-onnx>=0.6.1,<0.7",
+         "onnxruntime>=1.20.1"]
+
+[project.scripts]
+shh-code = "shh_code.cli:main"
+shh = "shh_code.cli:main"  # short name; desbma/shh (a systemd hardening tool) uses it too, see docs/install.md
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "shh_code.__version__"}
+
+[tool.setuptools.package-data]
+# Files other than .py that the package reads at run time. There are none today: the logo, price table,
+# deployment policy, trust roots and voice pins are Python constants, and Sigstore's TUF root ships inside the
+# sigstore wheel. tests/test_packaging.py fails when a data file appears under src/shh_code without a pattern
+# here, so add one with the file.
+shh_code = []
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "live: hits the real Tinfoil API (skipped without the TINFOIL_API_KEY variable or key file)",
+    "voice_live: runs the real speech engines on the cached, pinned models (skipped when they are not there)",
+    "voice_pins: fails until every voice model has a SHA-256 pin (scripts/pin_voice_models.py --write)",
+]
+addopts = "-m 'not live and not voice_live and not voice_pins'"
+timeout = 120  # pytest-timeout; a hung test fails with a traceback instead of stalling the run
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120  # the code's own width; p99.9 of lines is under 125, so this needs no reflow
+extend-exclude = ["scripts/prompt_eval_old"]  # frozen copy of an old prompt, kept for A/B evals
+src = ["src", "tests", "scripts"]  # first-party roots for import sorting
+
+[tool.ruff.lint]
+select = [
+    "E", "F", "W", "B", "I", "UP",
+    "S",        # bandit: eval/exec, pickle, weak hashes, TLS verify off, shell=True, assert in library code
+    "BLE",      # blind except; every deliberate one carries a noqa with its reason
+    "PLE",      # pylint errors
+    "PLR0124",  # x == x (comparison with itself)
+    "RUF100",   # a noqa that suppresses nothing
+]
+ignore = [
+    "S105", "S106", "S107",  # "hardcoded password": fires on names like PASSPHRASE_ENV, never on a secret
+    "S108",  # "/tmp" literals: the sandbox has to name the system temp dirs to mask or bind them
+    "S110", "S112",  # try/except/pass|continue: used only for best-effort cleanup, each under a BLE001 noqa
+    "S603", "S607",  # every subprocess call takes an argv list (S602 still flags shell=True)
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true  # keeps "from x import a, b as c" on one line, as the code writes it
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",  # pytest asserts
+    "E501",  # long fixtures, hex blobs and parametrize tables read better unwrapped
+    "S103", "S311", "S324",  # tests set file modes, draw seeded test data and build md5/sha1 checksum fixtures
+]
+# these import the `env` fixture from another test module and then take it as a parameter, which F811
+# reads as a redefinition; everywhere else F811 still catches two tests with the same name
+"tests/test_chat_mode.py" = ["F811"]
+"tests/test_attest_cmd.py" = ["F811"]
+"tests/test_p11_review_max_tokens.py" = ["F811"]
+"tests/test_instructions_shh.py" = ["F811"]
+"tests/test_p11_review_incognito.py" = ["F811"]
+"tests/test_memory_cli.py" = ["F811"]
+"tests/test_p11_cli_repl.py" = ["F811"]
+"tests/test_provider_refusal.py" = ["F811"]
+"tests/test_banner.py" = ["F811"]
+"tests/test_ui_durations_activity.py" = ["F811"]
+"tests/test_p29_session_cost.py" = ["F811"]
+"tests/test_voice_cli.py" = ["F811"]
+"tests/test_p11_sessions_recorder.py" = ["F811"]
+"tests/test_scope_agent.py" = ["F811"]
+"tests/test_web_settings.py" = ["F811"]
+"tests/test_web_searxpool.py" = ["F811"]
+"tests/test_web_searx_sticky.py" = ["F811"]
+"tests/test_sealed.py" = ["F811"]
+"tests/test_instructions_trust.py" = ["F811"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/shh_code", "scripts"]
+exclude = ["scripts/prompt_eval_old/"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+# untyped third-party modules: no stubs and no py.typed marker
+module = ["dcap_qvl", "sounddevice", "onnxruntime", "_pywhispercpp", "pywhispercpp.*", "piper.*", "pexpect", "pyte",
+          "espeakng_loader", "kokoro_onnx", "pygments.*"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# optional in the eval script (it falls back to chars/4 without it)
+module = ["tiktoken"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# the live-capture and prompt-eval harnesses patch methods on purpose to instrument a real run
+module = ["capture_live", "prompt_eval"]
+disable_error_code = ["method-assign"]

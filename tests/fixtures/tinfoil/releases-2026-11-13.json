@@ -1,0 +1,339 @@
+{
+ "read": "2026-11-13 from api.github.com/repos/<repo>/releases (tag_name, draft, prerelease, published_at only)",
+ "tinfoilsh/confidential-deepseek-v4-1-flash": [
+  {
+   "tag_name": "v0.0.10+b300-throughput",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-11-09T23:53:20Z"
+  },
+  {
+   "tag_name": "v0.0.10+b300",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-28T22:45:19Z"
+  },
+  {
+   "tag_name": "v0.0.10+b200",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-28T18:08:19Z"
+  },
+  {
+   "tag_name": "v0.0.9+b300-throughput",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-24T00:13:55Z"
+  },
+  {
+   "tag_name": "v0.0.8+b200",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-19T18:48:07Z"
+  },
+  {
+   "tag_name": "v0.0.7+b200",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-18T21:35:30Z"
+  },
+  {
+   "tag_name": "v0.0.6+b300",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-18T01:56:14Z"
+  },
+  {
+   "tag_name": "v0.0.6+b200",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-10-18T21:10:30Z"
+  },
+  {
+   "tag_name": "b200-kernels-v4",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-10-18T21:29:39Z"
+  },
+  {
+   "tag_name": "b200-kernels-v3",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-10-18T21:00:58Z"
+  },
+  {
+   "tag_name": "v0.0.5+b300",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-16T22:37:31Z"
+  },
+  {
+   "tag_name": "v0.0.5+b200",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-16T22:36:57Z"
+  },
+  {
+   "tag_name": "b200-kernels-v2",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-10-16T22:25:31Z"
+  },
+  {
+   "tag_name": "b200-kernels-v1",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-10-16T22:04:06Z"
+  },
+  {
+   "tag_name": "v0.0.4",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-15T22:19:04Z"
+  },
+  {
+   "tag_name": "v0.0.3",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-11T19:57:59Z"
+  },
+  {
+   "tag_name": "v0.0.2",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-11T17:04:20Z"
+  },
+  {
+   "tag_name": "v0.0.1",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-11T06:56:02Z"
+  }
+ ],
+ "tinfoilsh/confidential-gemma4-31b": [
+  {
+   "tag_name": "v0.0.31",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-11-10T20:40:42Z"
+  },
+  {
+   "tag_name": "v0.0.30",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-29T17:26:47Z"
+  },
+  {
+   "tag_name": "v0.0.29",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-26T22:24:17Z"
+  },
+  {
+   "tag_name": "v0.0.28",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-14T22:08:56Z"
+  },
+  {
+   "tag_name": "v0.0.27",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-14T20:10:35Z"
+  },
+  {
+   "tag_name": "v0.0.26",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-14T18:50:46Z"
+  },
+  {
+   "tag_name": "v0.0.25",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-08-12T07:51:25Z"
+  },
+  {
+   "tag_name": "v0.0.23",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-07-22T22:06:58Z"
+  },
+  {
+   "tag_name": "v0.0.22",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-07-22T16:51:18Z"
+  },
+  {
+   "tag_name": "v0.0.21",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-07-22T07:03:42Z"
+  },
+  {
+   "tag_name": "v0.0.20",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-07-22T06:25:40Z"
+  },
+  {
+   "tag_name": "v0.0.19",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-07-22T05:47:45Z"
+  },
+  {
+   "tag_name": "v0.0.18",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-06-11T00:26:33Z"
+  },
+  {
+   "tag_name": "v0.0.17",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-06-05T21:22:04Z"
+  },
+  {
+   "tag_name": "v0.0.16",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-06-05T04:40:46Z"
+  },
+  {
+   "tag_name": "v0.0.15",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-05-29T02:10:04Z"
+  },
+  {
+   "tag_name": "v0.0.14",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-05-29T01:25:18Z"
+  },
+  {
+   "tag_name": "v0.0.12",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-05-07T21:34:56Z"
+  },
+  {
+   "tag_name": "v0.0.10",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-27T21:50:23Z"
+  },
+  {
+   "tag_name": "v0.0.9",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-27T17:05:23Z"
+  },
+  {
+   "tag_name": "v0.0.8",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-24T17:26:47Z"
+  },
+  {
+   "tag_name": "v0.0.7",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-24T01:06:01Z"
+  },
+  {
+   "tag_name": "v0.0.6",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-23T01:16:21Z"
+  },
+  {
+   "tag_name": "v0.0.5",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-20T05:26:31Z"
+  },
+  {
+   "tag_name": "v0.0.4",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-08T01:45:43Z"
+  },
+  {
+   "tag_name": "v0.0.3",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-04-07T23:30:37Z"
+  },
+  {
+   "tag_name": "v0.0.2",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-07T23:02:46Z"
+  },
+  {
+   "tag_name": "v0.0.1",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-04-03T23:48:58Z"
+  }
+ ],
+ "tinfoilsh/confidential-glm5-3-nvfp4": [
+  {
+   "tag_name": "v0.0.10",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-28T18:06:26Z"
+  },
+  {
+   "tag_name": "v0.0.7",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-12T07:17:51Z"
+  },
+  {
+   "tag_name": "v0.0.6",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-12T01:57:27Z"
+  },
+  {
+   "tag_name": "v0.0.5",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-10-11T22:39:52Z"
+  },
+  {
+   "tag_name": "v0.0.4",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-30T04:39:20Z"
+  },
+  {
+   "tag_name": "v0.0.3",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-16T00:53:41Z"
+  },
+  {
+   "tag_name": "v0.0.2-vllm029",
+   "draft": false,
+   "prerelease": true,
+   "published_at": "2026-09-15T12:27:10Z"
+  },
+  {
+   "tag_name": "v0.0.2",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-02T03:26:17Z"
+  },
+  {
+   "tag_name": "v0.0.1",
+   "draft": false,
+   "prerelease": false,
+   "published_at": "2026-09-01T22:09:15Z"
+  }
+ ]
+}

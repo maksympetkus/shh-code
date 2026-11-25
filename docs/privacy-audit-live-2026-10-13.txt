@@ -1,0 +1,71 @@
+shh-code live privacy capture, 2026-10-13
+=============================================
+
+What was run
+------------
+scripts/capture_live.py (a copy of it, run from a scratch directory outside the repository) with the
+project's own interpreter, stdin from /dev/null, XDG_CONFIG_HOME/XDG_DATA_HOME/XDG_STATE_HOME/XDG_CACHE_HOME
+pointed at an empty temporary directory, and --incognito. The harness monkeypatches ssl.SSLSocket.send/write
+(the plaintext handed to the TLS layer, per SNI host), socket.socket.send/sendall/connect (plain sockets),
+httpcore's SyncStream.write, httpx.HTTPTransport.handle_request and urllib3's urlopen, then calls the CLI's
+main() in-process once per model:
+
+  shh-code chat -p "Reply with the word ok. MARKER-<16 random hex>" --model <m> --no-web --no-memory
+              --incognito --output-format json --max-tokens 64 --effort off --no-animations --no-markdown
+
+and finally attests the websearch enclave with WebsearchEnclave.verify(). The sandbox routes HTTPS through
+an HTTP proxy (HTTPS_PROXY); the pinned client tunnels through it with CONNECT.
+
+Results per enclave
+-------------------
+model                 attested  platform / GPUs            release                                           reply  tokens in/out  wall
+glm-5-3               yes       SEV-SNP, 4 NVIDIA GPUs     tinfoilsh/confidential-glm5-3-nvfp4@v0.0.7        "ok"   1069 / 8       59.9 s
+deepseek-v4-1-flash   yes       TDX, 8 NVIDIA GPUs         tinfoilsh/confidential-deepseek-v4-1-flash@v0.0.3 "ok"   1186 / 2       12.9 s
+gemma4-31b            yes       SEV-SNP, 1 NVIDIA GPU      tinfoilsh/confidential-gemma4-31b@v0.0.25         "ok"    966 / 2       16.7 s
+websearch             yes       SEV-SNP (AMD Genoa), 0 GPU tinfoilsh/confidential-websearch@v0.5.13          n/a    none           (attestation only, done twice)
+
+Enclave hosts that answered: glm-5-3-inf17-1, deepseek-v4-1-flash-inf16, gemma4-31b-inf6-3 (all
+.tinfoil.containers.tinfoil.dev) and websearch.tinfoil.sh. Every run reported attestation_ok, strict,
+byte_binding true, responses_verified 1, usage provenance "verified". The websearch attestation ran the ten
+checks (format/nonce, REPORT_DATA, keys, Sigstore code provenance with repo ID 1125178535, config policy,
+latest release per api.github.com, platform endorsements cvmimage@platform-v0.1.1, SEV-SNP with VCEK chain
+to the pinned ARK and CRL, measurement 67221ad2..., no GPU as required) and passed.
+
+Live tokens, all runs together: 3,221 input + 12 output = 3,233 (estimated cost about $0.003).
+
+Marker checks (the marker was a fresh MARKER-<hex> string per harness invocation, 23 characters)
+-----------------------------------------------------------------------------------------------
+                                                   glm-5-3  deepseek  gemma
+marker in plaintext handed to TLS, any host         no       no        no
+'"messages"' JSON key in plaintext to TLS, any host no       no        no
+marker in any URL, header or body (httpx/urllib3)   no       no        no
+marker in any plain-socket write (CONNECT lines)    no       no        no
+marker in httpcore stream writes                    no       no        no
+requests carrying a body                            2        3         2
+  ... of which to the attested enclave              1        1         1   (POST /v1/chat/completions, 4.1-4.2 KB,
+                                                                            binary EHBP frames, Ehbp-Encapsulated-Key present, not JSON)
+  ... attestation evidence, plaintext JSON by design NRAS    Phala+NRAS NRAS (GPU evidence 12-97 KB; TDX quote 10.5 KB to Phala)
+Authorization header sent to                        attested enclave host only, in every run
+HTTP requests recorded                              23       13        55
+TLS plaintext to the attested host                  5.3 KB   5.2 KB    5.3 KB (attestation GET, /v1/models probe, sealed chat)
+
+Hosts contacted (SNI / CONNECT targets)
+---------------------------------------
+all runs:      router-0.tinfoil.sh (host list only), api.github.com (latest release and platform release list),
+               tuf-repo-cdn.sigstore.dev (Sigstore trust root), nras.attestation.nvidia.com (GPU evidence, JWKS)
+glm-5-3:       kdsintf.amd.com (ASK/ARK chain and CRL); 9 enclave hosts (1 attested, 8 answered a bare GET /health
+               knock carrying no key and no nonce, 180 B of plaintext each)
+deepseek:      cloud-api.phala.network (Intel DCAP collateral for the TDX quote); 1 enclave host
+gemma4-31b:    kdsintf.amd.com; 41 enclave hosts knocked (the router lists many), 1 attested
+websearch:     websearch.tinfoil.sh, api.github.com, kdsintf.amd.com, tuf-repo-cdn.sigstore.dev
+TCP level:     every connection went to the sandbox proxy (<redacted>); the CONNECT request lines name
+               host:443 for each of the hosts above. The TLS pin to the attested key held through the tunnel.
+
+Observations
+------------
+- Nothing private left the process in the clear: the only bodies not sealed to an attested key were the
+  attestation evidence posted to NRAS (and, for TDX, Phala), which carries our nonce and hardware evidence.
+- The User-Agent on every httpx request, the enclave included, is "python-httpx/0.28.1". That tells each
+  host (not the proxy; the header travels inside TLS) which HTTP library and version the client runs. Local
+  web fetch and search send a fixed string ("shh-code"); the attestation and inference clients do not.
+- No key, salt or ciphertext was written anywhere by the harness; this file holds counts, hosts and booleans.

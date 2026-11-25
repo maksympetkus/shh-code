@@ -1,0 +1,16 @@
+# The sdist carries what it takes to run the test suite from it: the tests with their fixtures and golden
+# files, and the scripts and docs the tests read. The wheel is unaffected (it ships src/shh_code only).
+graft tests
+graft scripts
+graft docs
+# the README's demo GIF and any other media are for GitHub, not for the archives
+prune docs/media
+include CHANGELOG.md
+# the README links SECURITY.md
+include SECURITY.md
+# never ship a key, a secret or local clutter, whatever lies around in the checkout
+global-exclude *_API_KEY *_api_key *API_KEY* *api_key* *.key *.pem .env .env.* cache_secret session_key session_salt
+global-exclude __pycache__ *.py[cod] .DS_Store
+# AMD's public certificate chains (ARK and ASK) for the SEV-SNP tests: public, not secrets, and only these two
+include tests/fixtures/tinfoil/amd_genoa_chain.pem
+include tests/fixtures/tinfoil/amd_turin_chain.pem
