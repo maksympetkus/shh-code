@@ -2,8 +2,9 @@
 
 *Sovereign Human Headspace*
 
-> [!NOTE]
 > Anyone who thinks for themselves needs a safe place to think out loud: to turn over a personal question, work an idea through before it's ready, or build something that is their own. Done in a chat with a model, that thinking leaves a record on someone else's servers, where the provider may use it or train on it, and where a breach could hand your history to people who would use it against you. shh, short for Sovereign Human Headspace, exists so that your thinking can happen without leaving that record in readable form on anyone's servers: your prompts go only to an enclave the provider can't read, and shh checks that before it sends anything.
+
+![A recorded terminal session: shh-code verifies the model's enclave attestation, builds a small Game of Life in Python and asks before it runs the tests, plays the game, refuses to read an AWS credentials file while its sandbox hides an SSH key from a shell command, and ends on a Sovereign Human Headspace title card](docs/media/shh-demo.gif)
 
 shh-code can do most of what other coding agents do, but privately. It works in your terminal, reads, writes and edits files, runs shell commands and searches the web, and asks you before it changes or runs anything; `shh-code chat` turns it into a general assistant. What sets it apart is where your prompts go. It only talks to models running in attested, end-to-end encrypted confidential-computing enclaves (TEEs) on [Tinfoil](https://tinfoil.sh), and it refuses to send anything when it can't verify the enclave. There is no fallback to a plaintext or unattested path.
 
@@ -11,7 +12,7 @@ shh-code can do most of what other coding agents do, but privately. It works in 
 >
 > shh-code is an independent project and is not affiliated with Tinfoil.
 
-![A recorded terminal session: shh-code verifies the model's enclave attestation, builds a small Game of Life in Python and asks before it runs the tests, plays the game, refuses to read an AWS credentials file while its sandbox hides an SSH key from a shell command, and ends on a Sovereign Human Headspace title card](docs/media/shh-demo.gif)
+
 
 ## Why it's private
 
@@ -235,7 +236,8 @@ Contributions are welcome: bug reports, ideas and pull requests all help, at [gi
 
 ## Support
 
-If shh is useful to you and you'd like to help keep it going, you can support its development through [GitHub Sponsors](https://github.com/sponsors/USERNAME) or [Buy Me a Coffee](https://buymeacoffee.com/USERNAME). <!-- TODO: replace USERNAME --> Thank you; it makes a real difference.
+If shh is useful to you and you'd like to help keep it going, you can support its development through [Buy Me a Coffee](https://buymeacoffee.com/maksympetkus). <!-- TODO: replace USERNAME --> Thank you; it makes a real difference.
+<!-- [GitHub Sponsors](https://github.com/sponsors/maksympetkus) or  -->
 
 ## Licence
 
