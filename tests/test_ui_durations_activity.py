@@ -234,8 +234,8 @@ def test_sealed_only_with_a_verified_live_session():
 
 
 def test_thinking_count_in_the_verb():
-    assert model_activity(Backendish(), THINK, 1500).verb == "thinking (1.5k chars)"
-    assert model_activity(Backendish(), THINK, 12).verb == "thinking (12 chars)"
+    assert model_activity(Backendish(), THINK, 1500).verb == "thinking (~375 tokens)"
+    assert model_activity(Backendish(), THINK, 12).verb == "thinking (~3 tokens)"
 
 
 def test_web_labels():

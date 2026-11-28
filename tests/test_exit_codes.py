@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from shh_code import cli
+from shh_code.escwatch import PROMPT_GRACE
 
 CHILD = str(Path(__file__).with_name("cli_child.py"))
 FAKE_KEY = "tf-FAKEKEY-exit-codes-0123456789abcdef"
@@ -333,7 +334,10 @@ def repl(spawn, conf=None):
 
 def asked(t):
     """The whole permission question is on screen, up to its final ':'."""
-    return "[y]es" in t.text() and t.last_row().endswith(":")
+    shown = "[y]es" in t.text() and t.last_row().endswith(":")
+    if shown:  # a question reads only keys pressed after it was shown (escwatch.PROMPT_GRACE)
+        time.sleep(PROMPT_GRACE + 0.1)
+    return shown
 
 
 def test_ctrl_c_during_startup_attestation_with_p(pty):

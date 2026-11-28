@@ -56,13 +56,16 @@ _PREFER = [("Calc", "arithmetic"), ("DateTime", "dates"), ("Git", "read-only git
            ("RegexTest", "regexes"), ("MultiEdit", "several edits to one file")]
 
 
-def _prefer_line(tools: dict[str, Tool]) -> str:
+def _prefer_line(tools: dict[str, Tool], main: bool = True) -> str:
     have = [f"{name} for {what}" for name, what in _PREFER if name in tools]
     if not have:
         return _memory_lines(tools)
-    todo = " Use TodoWrite to track multi-step work." if "TodoWrite" in tools else ""
+    # the main agent gets _TODO_LINE instead; a sub-agent keeps this short mention
+    todo = " Use TodoWrite to track multi-step work." if "TodoWrite" in tools and not main else ""
     reports = ("- A sub-agent's report can be truncated; then read the rest with AgentResult. Never start an "
-               "agent again because its report was truncated.\n") if "AgentResult" in tools else ""
+               "agent again because its report was truncated. When you split work across sub-agents, give each "
+               "a separate set of files or sections and ask it to Grep first, read big files in ranges and "
+               "report briefly with file:line.\n") if "AgentResult" in tools else ""
     return f"- Prefer these tools to Bash: {', '.join(have)}.{todo}\n{reports}{_memory_lines(tools)}"
 
 
@@ -123,9 +126,29 @@ tool result: the project's instruction files for a directory you just reached, t
 first message.
 {finish}"""
 
+# The main agent's todo list (TodoWrite): the user follows a long turn by it on the status line.
+_TODO_LINE = ("- For a task of more than about three steps, start with a TodoWrite list of short, concrete steps "
+              "(a few words each). Keep it current: mark a step completed once it is done and the next in_progress, "
+              "and change or drop steps when the approach changes. Send each update in the same reply as the calls "
+              "that do the work, never in a reply of its own. Skip the list for small tasks.\n")
+
+# Added when an agent has SearchHistory (historysearch.py; settings "history_search").
+_HISTORY_LINE = ("- After a compaction, when you need an exact detail from earlier (an error message, what a file "
+                 "held before it changed, what the user said), look it up with SearchHistory instead of guessing "
+                 "or doing the work again.\n")
+
+
+def _history_line(tools: dict[str, Tool]) -> str:
+    return _HISTORY_LINE if "SearchHistory" in tools else ""
+
+
 # The main agent's closing reply; a sub-agent's report format (subagent.ROLE) replaces it.
 _FINISH = ("- When you finish, reply in a few sentences: what you changed and where, what you checked and what is "
-           "left for the user; no code.\n")
+           "left for the user; no code.\n"
+           # msgqueue.SENT_HEAD: messages the user typed while a turn was running
+           "- A user message that starts with \"[Sent while you were working\" was typed by the user while you were "
+           "busy. Take it as an addition or a correction to the task in hand, and if it tells you to do something "
+           "different, change course and do that instead.\n")
 
 
 def describe_tool(tool: Tool) -> str:
@@ -135,11 +158,12 @@ def describe_tool(tool: Tool) -> str:
 
 
 def build_system_prompt(cwd: str | os.PathLike | None = None, tools: dict[str, Tool] | None = None,
-                        *, native: bool = False, main: bool = True) -> str:
+                        *, native: bool = False, main: bool = True, user_shell: bool = False) -> str:
     """The system prompt. It must be byte-identical across turns and for every agent of the same kind, so
     the enclave's prefix cache can reuse it: nothing time-varying or per-instance goes in here (the date
     travels in the first user message, see first_turn_context). `main`: False for a sub-agent, whose
-    prompt leaves out the closing-reply line (its report format comes from subagent.ROLE)."""
+    prompt leaves out the closing-reply line (its report format comes from subagent.ROLE). `user_shell`: the user
+    can run commands with "! <command>" (the main agent at a code-mode prompt, see Agent.user_shell_offered)."""
     tools = TOOLS if tools is None else tools
     cwd = Path(cwd) if cwd is not None else Path.cwd()
     os_name = f"{platform.system()} {platform.release()}".strip() or "unknown"
@@ -151,9 +175,46 @@ def build_system_prompt(cwd: str | os.PathLike | None = None, tools: dict[str, T
         cwd=cwd,
         os=os_name,
         tools_section=tools_section,
-        prefer=_prefer_line(tools),
+        prefer=_prefer_line(tools, main) + (_TODO_LINE if main and "TodoWrite" in tools else "") + _history_line(tools),
         finish=_FINISH if main else "",
-    ) + _web_section(tools)
+    ) + (_user_shell_section(tools) if user_shell else "") + _steps_section(tools) + _web_section(tools)
+
+
+# Appended for the main agent at an interactive code-mode prompt, where the user can type "! <command>"
+# (usershell.py); -p, chat mode, sub-agents and --sealed runs leave it out.
+_USER_SHELL_SECTION = """
+# Commands the user runs
+The user can run a command themselves by typing `! <command>` at the prompt. It runs in their own shell, outside \
+the sandbox, and its output reaches you in a <user_shell> block with their next message. Suggest this only when \
+the command is not yours to run:
+- it is interactive: a login, a password or sudo prompt, an editor, anything that needs a terminal;
+- the sandbox blocked it, or it is beyond what your tools may do, and whether to run it is the user's call;
+- it needs credentials or network access you should not have;
+- it is a step only the user's own machine can take, such as letting a domain through a firewall.
+Otherwise {otherwise}. Never ask the user to run something to get around a denial they gave you, a refusal \
+or a safety check. When you do suggest one, give the exact command on one line, for example: type `! gh auth login`.
+"""
+
+
+def _user_shell_section(tools: dict[str, Tool]) -> str:
+    otherwise = "run commands with your own Bash tool" if "Bash" in tools else "work with your own tools"
+    return _USER_SHELL_SECTION.format(otherwise=otherwise)
+
+
+# Appended when an agent has the Steps tool (settings "steps"), so the prompt without it is unchanged.
+_STEPS_SECTION = """
+# Chaining calls
+Decide by what the next call needs from the one before it:
+- Nothing: put the calls in one reply; those that need no permission run side by side.
+- Only that it worked (edit a file, then run its tests; create a directory, then write files into it; \
+fix, then re-run): make one Steps call with them as its list. They run in order, stop at the first \
+failure, and you get every result back at once.
+- Its output, to choose the next call's arguments: wait for that result first.
+"""
+
+
+def _steps_section(tools: dict[str, Tool]) -> str:
+    return _STEPS_SECTION if "Steps" in tools else ""
 
 
 # Appended after everything else when an agent has the web tools, so the prompt without them is unchanged.
@@ -235,6 +296,7 @@ def build_chat_system_prompt(tools: dict[str, Tool], *, native: bool = False) ->
     if "MemoryWrite" in tools:
         memory += ("- Save durable, non-secret facts about the user with MemoryWrite when they ask you to "
                    "remember something or a preference is clearly lasting. Never save secrets, keys or passwords.\n")
+    memory += _history_line(tools)
     web = _web_section(tools)
     return _CHAT_TEMPLATE.format(tools_section=_chat_tools_section(tools, native), memory=memory,
                                  web_clause="" if web else " or browse the web") + web
@@ -248,10 +310,51 @@ def first_turn_context(today: _dt.date | None = None, instructions: str | None =
     is escaped so they cannot end the block early, and neither can pass for a shh-code note or lazy load."""
     date = f"Today's date: {(today or _dt.date.today()).isoformat()}"
     if instructions and instructions.strip():
-        date += f"\n\nProject instructions (AGENTS.md, SHH.md, SHH.local.md):\n{_escape(instructions)}\n"
+        date += f"{_INSTRUCTIONS_HEAD}{_escape(instructions)}\n"
     if memory and memory.strip():
         date += f"\n\n<saved_memories>\n{MEMORY_PREAMBLE}\n{_escape(memory)}\n</saved_memories>\n"
     return f"<context>{date}</context>\n\n"
+
+
+_INSTRUCTIONS_HEAD = "\n\nProject instructions (AGENTS.md, SHH.md, SHH.local.md):\n"
+_MEMORY_HEAD = "\n\n\n<saved_memories>\n"
+
+
+def context_instructions(content: object) -> str | None:
+    """The project instructions as the <context> block at the head of `content` (a first or summary message) holds
+    them, escaped as first_turn_context put them in; None when there is no such block or it has none."""
+    if not isinstance(content, str) or not content.startswith("<context>"):
+        return None
+    end = content.find("</context>")  # the first one ends the block: any inside it was escaped
+    block = content[:end] if end >= 0 else ""
+    i = block.find(_INSTRUCTIONS_HEAD)
+    if i < 0:
+        return None
+    body = block[i + len(_INSTRUCTIONS_HEAD):]
+    j = body.find(_MEMORY_HEAD)
+    return (body[:j] if j >= 0 else body).rstrip("\n")
+
+
+def escaped_instructions(text: str | None) -> str | None:
+    """`text` as context_instructions would give it back from a <context> block, or None for no instructions."""
+    return _escape(text) if text and text.strip() else None
+
+
+_CONTEXT_TAG_RE = re.compile(r"<(/?)context>")
+
+
+def strip_context(text: str) -> str:
+    """The user's own words: the first prompt without the <context>...</context> block the agent puts in
+    front of it (the date, project instructions, whatever else). Nested context tags inside the block are
+    matched up; text without a leading block comes back unchanged."""
+    if not text.startswith("<context>"):
+        return text
+    depth = 0
+    for m in _CONTEXT_TAG_RE.finditer(text):
+        depth += -1 if m.group(1) else 1
+        if depth == 0:
+            return text[m.end():].lstrip("\n")
+    return text
 
 
 # Fixed text at the head of the saved-memories block, whatever the memories say.

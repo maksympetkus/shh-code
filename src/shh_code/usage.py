@@ -106,6 +106,12 @@ def estimate_tokens(chars: int) -> int:
     return math.ceil(chars / 4)
 
 
+def approx_tokens(chars: int) -> str:
+    """A length in characters as the user sees it: '~1.2K tokens', by the same estimate the context meter
+    uses when a server sends no usage."""
+    return f"~{fmt(estimate_tokens(chars))} tokens"
+
+
 def message_chars(messages: list[dict]) -> int:
     """Characters of a request's messages (text and native tool calls), for the estimate."""
     total = 0
@@ -401,12 +407,23 @@ class UsageTracker:
         u = usage if isinstance(usage, dict) else {}
         prompt, completion = _int(u.get("prompt_tokens")), _int(u.get("completion_tokens"))
         if prompt is None or completion is None:
-            return self.record(agent, estimate_tokens(message_chars(messages)), estimate_tokens(reply_chars),
-                               0, ESTIMATED, cancelled=cancelled, model=model)
+            est = estimate_tokens(message_chars(messages))
+            est_cached = min(est, int(est * self.cached_share(agent)))
+            return self.record(agent, est, estimate_tokens(reply_chars), est_cached, ESTIMATED, cancelled=cancelled,
+                               model=model)
         details = u.get("prompt_tokens_details")
         cached = _int(details.get("cached_tokens")) if isinstance(details, dict) else None
         return self.record(agent, prompt, completion, min(cached or 0, prompt), provenance, cancelled=cancelled,
                            model=model)
+
+    def cached_share(self, agent: str) -> float:
+        """The share of the prompt served from the prefix cache in the agent's last request the server counted
+        (0.0 if there is none), for an estimated request: the conversation it resends is the same prefix, so
+        leaving the cache out would price all of it at the full input rate."""
+        with self.lock:
+            r = next((r for r in reversed(self._live()) if r.agent == agent and r.provenance != ESTIMATED
+                      and r.prompt > 0), None)
+        return 0.0 if r is None else max(0.0, min(1.0, r.cached / r.prompt))
 
     def record_search(self, agent: str) -> None:
         """One WebSearch through the Tinfoil websearch enclave (its per-call price plus one PII filter call)."""
@@ -643,8 +660,10 @@ class UsageTracker:
         with self.lock:
             e = self.earlier
             if self._searches[self._base[1]:] or self._fetches[self._base[2]:] or (e is not None and e.web):
-                web = ("; web calls at Tinfoil's per-request prices plus their readers' tokens, the injection check's "
-                       "tokens not included")
+                each = (f" ({pricing.fmt_usd(pricing.WEBSEARCH_PER_CALL)} each)"
+                        if pricing.WEBSEARCH_PER_CALL is not None else "")
+                web = (f"; web calls at Tinfoil's per-request prices{each} plus their readers' tokens, the injection "
+                       "check's tokens not included")
         runs, saved = "", ""
         if e is not None and (e.tokens.requests or e.usd):
             now = self.cost(earlier=False)
@@ -687,12 +706,17 @@ class UsageTracker:
         As the terminal narrows, the cost breakdown goes first, then "out", then "billed in" becomes "in",
         then the cost, then the tokens, leaving the context alone. [] before the first request. With
         session_label (the turn's usage line, where the turn's own cost comes first) the cost reads
-        "session $0.142", never with the breakdown: the status line has that."""
+        "session $0.142" ("session (incl. resumed) $0.142" when it counts earlier runs of a resumed session),
+        never with the breakdown: the status line has that."""
         ctx = self.context_text()
         t = self.session()
         full_cost, total = self.cost_text(), self.cost_text(breakdown=False)
         if session_label:
-            full_cost = total = f"session {total}" if total else ""
+            with self.lock:
+                e = self.earlier
+            resumed = e is not None and bool(e.tokens.requests or e.usd)
+            word = "session (incl. resumed)" if resumed else "session"
+            full_cost = total = f"{word} {total}" if total else ""
         if not t.requests:
             return [[ctx]] if ctx[0] else []
         m, note = mark(t.provenance), t.cancelled_note()

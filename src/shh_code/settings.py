@@ -1,7 +1,7 @@
 """User and project settings: the default model and reasoning effort.
 
-Two optional JSON files, each an object with the keys "model", "chat_model", "effort", "memory", "voice",
-"web" and "ui" (anything else is ignored):
+Two optional JSON files, each an object with the keys "model", "chat_model", "effort", "memory", "steps",
+"history_search", "voice", "web" and "ui" (anything else is ignored):
 
   user     ~/.shh/settings.json (SHH_HOME/settings.json when SHH_HOME is set)
   project  <project root>/.shh-code/settings.json, where the project root is the enclosing git work tree,
@@ -12,7 +12,11 @@ file > built in (the backend's default model, glm-5-3 on Tinfoil; no effort, i.e
 A value that is not valid (bad JSON, a model id that is not a plain name, an effort not in
 low/medium/high/off, a memory value other than true or false) is an error naming where it came from, never
 silently skipped. "memory": false in either file turns saved memories off (like --no-memory); memory is on
-otherwise, and a project file cannot turn it back on once the user file has turned it off.
+otherwise, and a project file cannot turn it back on once the user file has turned it off. "steps": true or
+false offers the model the Steps tool (calls run as ordered steps that stop at the first failure; agent.py) or
+not; the project file wins over the user file, and STEPS_DEFAULT applies when neither says. Code mode only.
+"history_search": true or false offers the SearchHistory tool (historysearch.py), with the same precedence and
+HISTORY_SEARCH_DEFAULT; in chat mode only the user file counts.
 
 Chat mode (`shh-code chat`) is not tied to a directory, so it reads the user file only, and there
 "chat_model" comes before "model": --model > SHH_CODE_MODEL > user chat_model > user model > built in.
@@ -150,6 +154,8 @@ PROJECT_DIR = ".shh-code"
 MODEL_ENV, EFFORT_ENV = "SHH_CODE_MODEL", "SHH_CODE_EFFORT"
 KEYS = ("model", "chat_model", "effort")
 MAX_BYTES = 64 * 1024
+STEPS_DEFAULT = False  # the Steps tool (ordered steps) is offered only when a settings file says "steps": true
+HISTORY_SEARCH_DEFAULT = False  # SearchHistory; see scripts/compaction_eval_results.md for why
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 BUILTIN = "built-in default"
 
@@ -228,6 +234,14 @@ def load(path: Path) -> dict:
         if not isinstance(data["memory"], bool):
             raise SettingsError(f"{path}: memory must be true or false (got {data['memory']!r})")
         out["memory"] = data["memory"]
+    if data.get("steps") is not None:
+        if not isinstance(data["steps"], bool):
+            raise SettingsError(f"{path}: steps must be true or false (got {data['steps']!r})")
+        out["steps"] = data["steps"]
+    if data.get("history_search") is not None:
+        if not isinstance(data["history_search"], bool):
+            raise SettingsError(f"{path}: history_search must be true or false (got {data['history_search']!r})")
+        out["history_search"] = data["history_search"]
     if data.get("voice") is not None and Path(path) == user_path():
         # only your own file can set voice (voice_settings); a project's "voice" key is ignored unread, so a
         # bad one cannot stop the program
@@ -495,6 +509,29 @@ def memory_enabled(project_root: str | os.PathLike | None) -> bool:
     project_root is None, as in chat mode). Raises SettingsError."""
     paths = [user_path()] if project_root is None else [project_path(project_root), user_path()]
     return all(load(p).get("memory") is not False for p in paths)
+
+
+def steps_enabled(project_root: str | os.PathLike | None) -> bool:
+    """Whether the model is offered the Steps tool (ordered steps that stop at the first failure): the project
+    file's "steps" if it has one, else the user file's, else STEPS_DEFAULT. Raises SettingsError."""
+    paths = [user_path()] if project_root is None else [project_path(project_root), user_path()]
+    for p in paths:
+        value = load(p).get("steps")
+        if value is not None:
+            return bool(value)
+    return STEPS_DEFAULT
+
+
+def history_search_enabled(project_root: str | os.PathLike | None) -> bool:
+    """Whether the model is offered SearchHistory (historysearch.py): the project file's "history_search" if it has
+    one, else the user file's, else HISTORY_SEARCH_DEFAULT (the user file only when project_root is None, as in chat
+    mode). Raises SettingsError."""
+    paths = [user_path()] if project_root is None else [project_path(project_root), user_path()]
+    for p in paths:
+        value = load(p).get("history_search")
+        if value is not None:
+            return bool(value)
+    return HISTORY_SEARCH_DEFAULT
 
 
 def project_sets(project_root: str | os.PathLike, key: str) -> bool:

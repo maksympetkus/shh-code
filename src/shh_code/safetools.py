@@ -1719,73 +1719,132 @@ def git_tool(args: dict, cwd: Path) -> str:
 
 # ---------------------------------------------------------------- TodoWrite
 
-TODO_STATUSES = ("pending", "in_progress", "completed")
-MAX_TODOS = 50
+TODO_STATUSES = ("pending", "in_progress", "completed", "dropped")
+MAX_TODOS = 20  # a longer list keeps its first MAX_TODOS items (and the reply says so)
+MAX_TODO_CHARS = 120  # of an item's text, and of the "now" note
+_TODO_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]+")
+
+
+def clean_todo_text(text: str, limit: int = MAX_TODO_CHARS) -> str:
+    """One short line of plain text: escape sequences dropped, control, bidi and zero-width characters turned
+    into spaces, whitespace collapsed, cut to `limit` with "…"."""
+    from .tools import plain_text
+
+    text = " ".join(_TODO_CONTROL.sub(" ", plain_text(text)).split())
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
 class TodoList:
-    """A per-agent task list; the TodoWrite tool replaces it wholesale on each call."""
+    """A per-agent todo list: an ordered list of steps, each pending, in_progress, completed or dropped, plus an
+    optional one-line "now" note. The TodoWrite tool replaces it wholesale on each call. The status line, the
+    checklist printed when it changes, /todos and compaction all read it from here."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._items: list[dict] = []
+        self._now = ""
+        self.cut = 0  # items left out of the last replace() because the list was longer than MAX_TODOS
 
-    def replace(self, items: list) -> None:
-        if len(items) > MAX_TODOS:
-            raise ToolError(f"at most {MAX_TODOS} todo items")
+    def replace(self, items: list, now: object = None) -> None:
+        """Set the list. Raises ToolError (and keeps the old list) on an item that is not an object, has no
+        text or has an unknown status. "content" holds the text ("title" is taken for it too); the "activeForm"
+        that older versions saved is ignored, so their sessions still load."""
         clean = []
-        for n, it in enumerate(items, 1):
+        for n, it in enumerate(items[:MAX_TODOS], 1):
             if not isinstance(it, dict):
                 raise ToolError(f"todo {n} must be an object with content and status")
-            content, status = it.get("content"), it.get("status", "pending")
-            if not isinstance(content, str) or not content.strip():
+            content, status = it.get("content", it.get("title")), it.get("status", "pending")
+            if not isinstance(content, str) or not clean_todo_text(content):
                 raise ToolError(f"todo {n} needs a non-empty 'content' string")
             if status not in TODO_STATUSES:
-                raise ToolError(f"todo {n} has status {status!r}; use one of: {', '.join(TODO_STATUSES)}")
-            item = {"content": content.strip()[:500], "status": status}
-            if isinstance(it.get("activeForm"), str) and it["activeForm"].strip():
-                item["activeForm"] = it["activeForm"].strip()[:500]
-            clean.append(item)
+                raise ToolError(f"todo {n} has status {str(status)[:40]!r}; use one of: {', '.join(TODO_STATUSES)}")
+            clean.append({"content": clean_todo_text(content), "status": status})
         if sum(1 for it in clean if it["status"] == "in_progress") > 1:
             raise ToolError("only one todo may be in_progress at a time")
+        if now is not None and not isinstance(now, str):
+            raise ToolError("'now' must be a string")
         with self._lock:
             self._items = clean
+            self._now = clean_todo_text(now) if now else ""
+            self.cut = max(0, len(items) - MAX_TODOS)
 
     def items(self) -> list[dict]:
         with self._lock:
             return [dict(it) for it in self._items]
 
-    def current(self) -> str | None:
+    @property
+    def now(self) -> str:
         with self._lock:
-            for it in self._items:
-                if it["status"] == "in_progress":
-                    return it.get("activeForm") or it["content"]
-        return None
+            return self._now
+
+    def state(self) -> tuple[tuple[tuple[str, str], ...], str]:
+        """What the checklist compares to tell whether the list changed."""
+        with self._lock:
+            return tuple((it["content"], it["status"]) for it in self._items), self._now
+
+    def position(self) -> tuple[int, int, str, str] | None:
+        """(number of the step in hand, steps counted, its text, the next pending step's text or ""), or None
+        without a list. The step in hand is the first in_progress one, else the first pending one; dropped
+        steps are not counted. A list with every step completed gives the last one, numbered total/total."""
+        with self._lock:
+            live = [it for it in self._items if it["status"] != "dropped"]
+        if not live:
+            return None
+        at = next((i for i, it in enumerate(live) if it["status"] == "in_progress"), None)
+        if at is None:
+            at = next((i for i, it in enumerate(live) if it["status"] == "pending"), len(live) - 1)
+        nxt = next((it["content"] for it in live[at + 1:] if it["status"] == "pending"), "")
+        return at + 1, len(live), live[at]["content"], nxt
+
+    def current(self) -> str | None:
+        """The text of the first in_progress item, or None."""
+        with self._lock:
+            return next((it["content"] for it in self._items if it["status"] == "in_progress"), None)
+
+    def progress(self) -> str | None:
+        """The step in progress as "2/4 text" (a sub-agent's row), or None when nothing is in progress."""
+        pos = self.position()
+        return f"{pos[0]}/{pos[1]} {pos[2]}" if pos and self.current() is not None else None
+
+    def done(self) -> bool:
+        with self._lock:
+            return bool(self._items) and all(it["status"] in ("completed", "dropped") for it in self._items)
 
     def render(self) -> str:
-        marks = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]"}
+        """The list as plain text (/todos, compaction): one "[x] text" line per item, then "now: ..." if set."""
+        marks = {"pending": "[ ]", "in_progress": "[>]", "completed": "[x]", "dropped": "[-]"}
         items = self.items()
         if not items:
             return "(no todos)"
-        return "\n".join(f"{marks[it['status']]} {it['content']}" for it in items)
+        lines = [f"{marks[it['status']]} {it['content']}" for it in items]
+        now = self.now
+        return "\n".join(lines + ([f"now: {now}"] if now else []))
+
+    def ack(self) -> str:
+        """TodoWrite's reply to the model: short, since the model has just sent the list itself."""
+        items = self.items()
+        if not items:
+            return "Todo list cleared."
+        done = sum(1 for it in items if it["status"] == "completed")
+        pos = self.position()
+        where = f"; step {pos[0]}/{pos[1]} in hand" if pos and not self.done() else ""
+        cut = f" Only the first {MAX_TODOS} items were kept ({self.cut} left out)." if self.cut else ""
+        return f"Todo list saved: {done}/{len(items)} completed{where}.{cut}"
 
 
 def make_todo_tool(todo_list: TodoList) -> Tool:
     def todo_tool(args: dict, cwd: Path) -> str:
-        todo_list.replace(_list_arg(args, "todos"))
-        items = todo_list.items()
-        counts = {s: sum(1 for it in items if it["status"] == s) for s in TODO_STATUSES}
-        return (f"Todo list updated ({counts['completed']} done, {counts['in_progress']} in progress, "
-                f"{counts['pending']} pending):\n{todo_list.render()}")
+        todo_list.replace(_list_arg(args, "todos"), args.get("now"))
+        return todo_list.ack()
 
-    return Tool("TodoWrite", "Keep a task list for multi-step work. Send the whole list each time; "
-                "items are {content, status: pending|in_progress|completed}. Keep exactly one in_progress; mark an "
-                "item completed only once it is done and checked.",
-                [Param("todos", "array", "the complete list of {content, status, activeForm?} objects", items={
+    return Tool("TodoWrite", "The todo list for a task of several steps, shown to the user: short steps in order, "
+                "each pending, in_progress, completed or dropped. Send the whole list each time. It needs no "
+                "permission, so send it beside the calls doing the work, not in a reply of its own.",
+                [Param("todos", "array", f"the whole list, at most {MAX_TODOS} {{content, status}} objects", items={
                     "type": "object", "properties": {"content": {"type": "string"},
-                                                     "status": {"type": "string", "enum": list(TODO_STATUSES)},
-                                                     "activeForm": {"type": "string"}},
-                    "required": ["content", "status"]})],
+                                                     "status": {"type": "string", "enum": list(TODO_STATUSES)}},
+                    "required": ["content", "status"]}),
+                 Param("now", "string", "one line on what you are doing now", False)],
                 todo_tool, summary_keys=())
 
 

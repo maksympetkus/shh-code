@@ -48,6 +48,11 @@ class ProvenanceError(netretry.Unanswered, ValueError):
     pass
 
 
+class GitHubUnavailable(ProvenanceError):
+    """api.github.com could not answer (unreachable, rate-limited, or a 403/5xx) and the lookup was one Tinfoil's
+    proxy is not asked for (plain_line_release): the caller falls back to a question the proxy does serve."""
+
+
 class ReleaseListDisagrees(ProvenanceError):
     """The release list does not name the release given as the latest as the top of its line. Two answers of
     different ages (a cached "latest" and a fresh list, or the reverse) can disagree this way after a new
@@ -353,10 +358,40 @@ def _rate_limited(r: httpx.Response) -> float | None:
         return time.time() + 3600
 
 
+RATE_LIMIT_HINT = ("Without a token GitHub allows 60 requests an hour, shared by everything on this network address, "
+                   "sandboxes included. Set GITHUB_TOKEN to raise that to 5,000 an hour; a fine-grained token with no "
+                   "permissions is enough.")
+
+
 def rate_limit_message(reset: float) -> str:
     who = "your GITHUB_TOKEN" if _token() else "unauthenticated requests"
     at = time.strftime("%H:%M", time.localtime(reset))
     return f"GitHub's rate limit for {who} ran out; try again after {at}"
+
+
+EXCERPT_LIMIT = 160
+# reply headers that say why a proxy or gateway refused; nothing else of a refusal is shown
+_REFUSAL_HEADERS = ("x-ratelimit-remaining", "x-ratelimit-reset", "retry-after", "x-github-request-id", "server")
+
+
+def _refusal_detail(r: httpx.Response) -> str:
+    """A short, safe note on why a server refused: a few telling headers and the start of the body, on one line,
+    printable ASCII only (anything else escaped), loaded secrets taken out, capped at EXCERPT_LIMIT characters."""
+    from ..keyfile import loaded_secrets
+
+    parts = [f"{h}={r.headers[h]}" for h in _REFUSAL_HEADERS if h in r.headers]
+    try:
+        text = r.content[:4 * EXCERPT_LIMIT].decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - a body that cannot be read is simply not shown
+        text = ""
+    for secret in sorted({*loaded_secrets(), _token() or ""} - {""}, key=len, reverse=True):
+        text = text.replace(secret, "<redacted>")
+    text = " ".join(text.split())
+    if text:
+        parts.append(repr(text)[1:-1] if text.isascii() else text.encode("ascii", "backslashreplace").decode())
+    out = "; ".join(parts)
+    out = "".join(c if " " <= c <= "~" else "?" for c in out)
+    return out[:EXCERPT_LIMIT] + ("..." if len(out) > EXCERPT_LIMIT else "")
 
 
 def _limited_until() -> float | None:
@@ -372,26 +407,40 @@ def reset_rate_limit() -> None:
 
 
 def _github_get(path: str, http: httpx.Client, what: str, reply: str, *,
-                skip_github: bool = False) -> tuple[httpx.Response, str]:
+                skip_github: bool = False, proxy: bool = True) -> tuple[httpx.Response, str]:
     """GET path from api.github.com, or from Tinfoil's proxy only if GitHub is unreachable or rate-limiting
     us. Returns the 200 response and which of the two gave it. GitHub's replies go through ghcache: a fresh
     one is reused without asking, an older one is revalidated with If-None-Match. While GitHub's rate limit is
-    known to be exhausted, it is not asked until the time it gave for the reset."""
+    known to be exhausted, it is not asked until the time it gave for the reset. With proxy=False the proxy is
+    never asked and a GitHub that could not answer raises GitHubUnavailable.
+
+    A reply not in the cache (or too old) is fetched under ghcache.fetching(path), a lock shared with other
+    processes, which then look in the cache again: two runs that start at once ask GitHub once."""
     with ghcache.url_lock(path):
-        return _github_get_locked(path, http, what, reply, skip_github)
+        cached, fresh = (None, False) if skip_github else ghcache.get(path)
+        if cached is not None and fresh:
+            return httpx.Response(200, content=cached.body), "api.github.com"
+        if skip_github:
+            return _github_get_locked(path, http, what, reply, skip_github, proxy, cached)
+        with ghcache.fetching(path):
+            again, fresh = ghcache.get(path)  # another process may have fetched it while we waited
+            if again is not None and fresh:
+                return httpx.Response(200, content=again.body), "api.github.com"
+            return _github_get_locked(path, http, what, reply, skip_github, proxy, again or cached)
 
 
-def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str,
-                       skip_github: bool) -> tuple[httpx.Response, str]:
+def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, skip_github: bool, proxy: bool,
+                       cached: ghcache.Entry | None) -> tuple[httpx.Response, str]:
     global _rate_reset
-    cached, fresh = (None, False) if skip_github else ghcache.get(path)
-    if cached is not None and fresh:
-        return httpx.Response(200, content=cached.body), "api.github.com"
     errors: list[str] = []
     unanswered = True  # every failure so far was no answer, or a busy one (ProvenanceError.network)
     limited = _limited_until()
     for base, name in ((GITHUB_API, "api.github.com"), (GITHUB_PROXY, "github-proxy.tinfoil.sh")):
         headers = {"Accept": "application/vnd.github+json"}
+        if name != "api.github.com" and not proxy:
+            # every way of getting here is GitHub being unavailable to us: an answer that is not breaks out above
+            rest = "; ".join(errors)
+            raise GitHubUnavailable(f"could not look up {what} ({rest})", network=unanswered and bool(errors))
         if name == "api.github.com":
             if limited is not None:
                 errors.append(rate_limit_message(limited))
@@ -442,6 +491,12 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str,
                 break
         elif r.status_code == 200:
             return r, name
+        else:
+            # the proxy refused: say why, as far as its reply tells (a few headers and the start of the body)
+            detail = _refusal_detail(r)
+            errors.append(f"{name}: HTTP {r.status_code}" + (f" ({detail})" if detail else ""))
+            unanswered = unanswered and netretry.busy(r.status_code)
+            break
         errors.append(f"{name}: HTTP {r.status_code}")
         unanswered = unanswered and netretry.busy(r.status_code)
         if r.status_code not in _FALLBACK_STATUSES:
@@ -449,7 +504,8 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str,
     limit = [e for e in errors if e.startswith("GitHub's rate limit")]
     if limit:
         rest = "; ".join(e for e in errors if e not in limit)
-        raise ProvenanceError(f"{limit[0]} (could not look up {what}{'; ' + rest if rest else ''})",
+        hint = "" if _token() else f". {RATE_LIMIT_HINT}"
+        raise ProvenanceError(f"{limit[0]} (could not look up {what}{'; ' + rest if rest else ''}){hint}",
                               network=unanswered)
     raise ProvenanceError(f"could not look up {what} ({'; '.join(errors)})", network=unanswered and bool(errors))
 
@@ -464,29 +520,35 @@ _Found = list[tuple[tuple[int, int, int], dict]]
 _LINE_RE = re.compile(r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*")
 
 
-def _release_list(repo: str, http: httpx.Client, what: str) -> tuple[list[dict], str]:
+_Stop = Callable[[list[dict]], bool]
+
+
+def _release_list(repo: str, http: httpx.Client, what: str, *, proxy: bool = True,
+                  stop: _Stop | None = None) -> tuple[list[dict], str]:
     """Every release of repo, read page by page to the end of the list, and which source listed them. Every
     page must come from the same source. Nothing here relies on the order GitHub lists releases in: callers
     sort by version. A
     list that still goes on after _RELEASE_PAGES pages is refused, since a release on a page not read could be
-    the one that matters."""
+    the one that matters. With `stop`, reading ends early after the first page for which stop(that page) is
+    true (latest_series_release's want); with proxy=False the proxy is never asked (GitHubUnavailable)."""
     try:
-        return _read_pages(repo, http, what, skip_github=False)
+        return _read_pages(repo, http, what, skip_github=False, proxy=proxy, stop=stop)
     except _MixedSources:
         # GitHub stopped answering partway (its rate limit ran out): read the whole list from the proxy instead
-        return _read_pages(repo, http, what, skip_github=True)
+        return _read_pages(repo, http, what, skip_github=True, proxy=proxy, stop=stop)
 
 
 class _MixedSources(Exception):
     pass
 
 
-def _read_pages(repo: str, http: httpx.Client, what: str, *, skip_github: bool) -> tuple[list[dict], str]:
+def _read_pages(repo: str, http: httpx.Client, what: str, *, skip_github: bool, proxy: bool = True,
+                stop: _Stop | None = None) -> tuple[list[dict], str]:
     source = None
     out: list[dict] = []
     for page in range(1, _RELEASE_PAGES + 1):
         r, name = _github_get(f"/repos/{repo}/releases?per_page=100&page={page}", http, what, "release-list",
-                              skip_github=skip_github)
+                              skip_github=skip_github, proxy=proxy)
         if source is not None and name != source:
             if not skip_github and name != "api.github.com":
                 raise _MixedSources
@@ -500,7 +562,7 @@ def _read_pages(repo: str, http: httpx.Client, what: str, *, skip_github: bool) 
         if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
             raise ProvenanceError(f"{name} returned a release list that is not a list of JSON objects")
         out.extend(data)
-        if len(data) < 100:
+        if len(data) < 100 or (stop is not None and stop(data)):
             return out, source
     raise ProvenanceError(f"{what}: the release list of {repo} runs past {_RELEASE_PAGES * 100} releases, so "
                           "shh-code cannot be sure which is the latest; update shh-code")
@@ -511,17 +573,21 @@ def _stable(x: dict, tag_re: re.Pattern[str]) -> re.Match[str] | None:
     return m if m and not x.get("draft") and not x.get("prerelease") else None
 
 
-def _series(repo: str, prefix: str, http: httpx.Client, what: str,
-            line: str = "") -> tuple[_Found, str, tuple[str, ...]]:
+def _series(repo: str, prefix: str, http: httpx.Client, what: str, line: str = "", *, proxy: bool = True,
+            want: str | None = None) -> tuple[_Found, str, tuple[str, ...]]:
     """The stable (published, non-draft, non-prerelease) releases tagged <prefix>X.Y.Z, or <prefix>X.Y.Z+<line>
     when a release line (build-metadata suffix) is given, highest version first, which source listed them, and
     the tags of that form the list shows but flags as prereleases. Tags of other lines never match. The whole
     release list is read (_release_list) and sorted by version here, so neither the line's top release nor the
-    one before it can be missed because GitHub listed them late."""
+    one before it can be missed because GitHub listed them late. The one exception is `want`: reading stops after
+    the first page that lists `want` as a stable release (see latest_series_release)."""
     if line and not _LINE_RE.fullmatch(line):
         raise ProvenanceError(f"malformed release line {line[:60]!r}")
     tag_re = re.compile(re.escape(prefix) + _SEMVER_RE + (re.escape("+" + line) if line else "") + r"\Z")
-    items, source = _release_list(repo, http, what)
+
+    def has_want(page: list[dict]) -> bool:
+        return any(x.get("tag_name") == want and _stable(x, tag_re) for x in page)
+    items, source = _release_list(repo, http, what, proxy=proxy, stop=has_want if want else None)
     found: _Found = []
     flagged: list[str] = []
     for x in items:
@@ -573,7 +639,7 @@ def line_releases(repo: str, latest: str, http: httpx.Client) -> list[Release]:
     return out
 
 
-def latest_line_release(repo: str, like: str, http: httpx.Client) -> Release:
+def latest_line_release(repo: str, like: str, http: httpx.Client, *, proxy: bool = True) -> Release:
     """The highest stable release of repo in the same series and release line as the tag `like`: for
     v0.0.8+b200 the highest <v>X.Y.Z+b200, for v0.0.4 the highest vX.Y.Z without a build suffix. From the
     release list, by version order.
@@ -587,25 +653,46 @@ def latest_line_release(repo: str, like: str, http: httpx.Client) -> Release:
     prefix, line = _series_prefix(like)
     shown = f"{prefix}X.Y.Z+{line}" if line else f"{prefix}X.Y.Z (no build suffix)"
     what = f"the latest {shown} release of {repo}"
-    found, source, _ = _series(repo, prefix, http, what, line)
+    found, source, _ = _series(repo, prefix, http, what, line, proxy=proxy)
     if not found:
         raise ProvenanceError(f"{repo} has no stable {shown} release")
     x = found[0][1]
     return Release(x["tag_name"], _body_digest(x), source)
 
 
-def latest_series_release(repo: str, prefix: str, asset: str, http: httpx.Client) -> Release:
+def plain_line_release(repo: str, like: str, http: httpx.Client) -> Release:
+    """latest_line_release from api.github.com alone, for an enclave on a plain (suffixless) line: the line's
+    release list names its latest release by version order, and the same reply, from the cache, then serves
+    line_releases, so an attestation makes one request where /releases/latest and the list made two, and the two
+    can no longer disagree (ReleaseListDisagrees). Tinfoil's proxy answers HTTP 400 for a model repository's
+    list, so it is not asked: when GitHub cannot answer this raises GitHubUnavailable, and the caller asks
+    latest_release instead, which the proxy does serve (attestation/tinfoil.py)."""
+    if _series_prefix(like)[1]:
+        raise ProvenanceError(f"{like[:60]!r} is not on a plain release line")
+    return latest_line_release(repo, like, http, proxy=False)
+
+
+def latest_series_release(repo: str, prefix: str, asset: str, http: httpx.Client, want: str | None = None
+                          ) -> Release:
     """The highest stable release tagged <prefix>X.Y.Z in a repo that also cuts other releases, and the
     sha256 GitHub records for its asset named `asset`, with every stable release of the series below it
     (highest first) as .series.
 
     Tinfoil's cvmimage repo publishes its platform endorsements as platform-vX.Y.Z releases next to the
     runtime image releases, and marks them not-latest, so /releases/latest cannot answer this. GitHub
-    lists releases newest first, so the series' newest releases are on the first pages that have any."""
+    lists releases newest first, so the series' newest releases are on the first pages that have any.
+
+    `want` is the release the enclave runs. When a page lists it as a stable release, the pages after it are not
+    read (cvmimage has 168 releases, two pages, and every platform release is on page 1). Everything the enclave
+    is accepted or refused on comes from its own entry, which is on that page: whether it is listed, stable, and
+    has the asset with the enclave's digest. What may differ is only the note about newer releases: one that sat
+    on an unread page (published before 100 newer releases of the repo, which GitHub lists newest first) is not
+    seen, so the enclave's release can be called the latest, or "older; the latest is" a lower one. When `want`
+    is on no page read, the whole list is read as before."""
     if not _REPO_RE.match(repo) or not re.fullmatch(r"[A-Za-z0-9_.-]+", prefix):
         raise ProvenanceError(f"malformed repo or tag prefix {repo!r} {prefix!r}")
     what = f"the latest {prefix}* release of {repo}"
-    found, source, flagged = _series(repo, prefix, http, what)
+    found, source, flagged = _series(repo, prefix, http, what, want=want)
     if not found:
         raise ProvenanceError(f"{repo} has no stable {prefix}X.Y.Z release")
 

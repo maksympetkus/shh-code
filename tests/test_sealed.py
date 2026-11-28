@@ -259,7 +259,7 @@ def test_voice_mode_and_price_check_are_refused(env, capsys):
 # ------------------------------------------------------------------ REPL commands
 
 def test_every_command_is_classified():
-    assert set(names()) | {"#"} == set(sealed.REFUSED_COMMANDS) | set(sealed.ALLOWED_COMMANDS)
+    assert set(names()) | {"#", "!"} == set(sealed.REFUSED_COMMANDS) | set(sealed.ALLOWED_COMMANDS)
     assert not set(sealed.REFUSED_COMMANDS) & set(sealed.ALLOWED_COMMANDS)
 
 
@@ -268,12 +268,12 @@ def test_refused_commands_say_why_and_allowed_ones_work(env, capsys, tmp_path):
     extra = tmp_path / "extra"
     extra.mkdir()
     lines = ["/memory", "/memory add --user remember me", "# a note", "/voice on", "/web", "/web search tinfoil",
-             f"/add-dir {extra}", "/model m-two", "/effort high", "/exit"]
+             f"/add-dir {extra}", "/model m-two", "/effort high", "! touch ran.txt", "/exit"]
     assert env.run("--sealed", lines=lines) == 0
     cap = capsys.readouterr()
     text = cap.out + cap.err
-    assert text.count("is not available with --sealed") == 6
-    for word in ("/memory", "#", "/voice", "/web"):
+    assert text.count("is not available with --sealed") == 7 and not (env.project / "ran.txt").exists()
+    for word in ("/memory", "#", "/voice", "/web", "!"):
         assert f"{word} is not available with --sealed" in text
     assert f"Added {extra.resolve()}" in text and "Switched to m-two." in text and "Effort set to high." in text
 

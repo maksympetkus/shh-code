@@ -248,7 +248,7 @@ def test_verification_failure_discards_the_held_text_and_says_how_much(tmp_path)
     assert result.status == "verification_failed"
     p = plain(out.getvalue()) + err.getvalue()
     assert "Unverified" not in p and "part" not in p
-    assert f"{len('Unverified **part** | a |')} characters of unverified text discarded" in p
+    assert "~7 tokens of unverified text discarded" in p  # 25 characters, estimated as tokens
     assert "verified enclave (stream truncated)" in err.getvalue()
 
 

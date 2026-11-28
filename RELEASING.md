@@ -18,7 +18,7 @@ The steps for cutting a release, as 0.4.0 and 0.5.0 were cut. Nothing here pushe
 
 5. **Write the changelog entry.** `## [Unreleased]` stays at the top, empty; below it goes `## [X.Y.Z] - YYYY-MM-DD` with the span of work ("The work from <date> up to the release on <date>.") and a readable summary of everything since the last tag, under Added, Changed, Fixed and Known issues. Commit the version bump and the changelog as "Release X.Y.Z".
 
-6. **Fill in the donation links.** Replace the `USERNAME` placeholders in the README's Support section (the GitHub Sponsors and Buy Me a Coffee links, and the TODO comment beside them) and in `.github/FUNDING.yml`, where the two entries also need uncommenting before GitHub shows a Sponsor button.
+6. **Check the donation links.** Buy Me a Coffee is live in the README's Support section and in `.github/FUNDING.yml`. GitHub Sponsors is commented out in both; once that account is set up, uncomment the `github:` entry in FUNDING.yml with the username filled in, and put the commented link back into the Support sentence.
 
 7. **Build and inspect the archives.** `uv build --out-dir <dir>` makes the sdist and the wheel. List both (`tar tzf`, `unzip -l`) and make sure neither holds a key file, `.env`, `tests/tls_lab` secrets or scratch directories, then grep their contents for the key values (`grep -c -F -f TINFOIL_API_KEY` over the extracted files must print 0), and do the same over `git log -p --all` and over the tree you are about to publish. `scripts/install_smoke.py` does the same checks and a clean install on its own.
 

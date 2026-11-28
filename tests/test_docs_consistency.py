@@ -146,6 +146,7 @@ HOST = re.compile(r"(?<![\w.*-])(\*\.)?((?:[a-z0-9-]+\.)+" + TLD + r")(?![\w-])"
 # names the local fetcher refuses outright
 NOT_HOSTS = {
     "docs.example.com", "setup.docs-example.net", "init.sh",  # scripts/prompt_eval.py tasks
+    "limits.local",  # local/limits.local.toml, a file in scripts/compaction_eval_long.py
     "example.com",  # the page scripts/live_dogfood.py fetches
     "metadata.google.internal", "instance-data.ec2.internal", "metadata.azure.com",
     "metadata.platformequinix.com", "metadata.tencentyun.com",  # web/localfetch.py blocklist
@@ -300,13 +301,13 @@ def test_readme_images_are_relative_and_live_under_docs_media():
     assert re.search(r"^prune docs/media$", (ROOT / "MANIFEST.in").read_text(), re.M)
 
 
-def test_funding_stays_off_while_the_readme_has_placeholders():
-    """No Sponsor button points at a placeholder: FUNDING.yml has no live entry while the README's Support links
-    still say USERNAME."""
+def test_funding_and_support_links_have_no_placeholders():
+    """The Sponsor button and the README's Support links point at real accounts, not a USERNAME placeholder. A
+    commented-out entry may wait for its account to be set up."""
+    support = re.sub(r"<!--.*?-->", "", _section(README, "Support"), flags=re.S)
+    assert "USERNAME" not in support and "TODO" not in support, support
     funding = ROOT / ".github" / "FUNDING.yml"
-    support = _section(README, "Support")
-    if "USERNAME" in support:
-        assert "<!-- TODO: replace USERNAME -->" in support
-        if funding.exists():
-            live = [ln for ln in funding.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-            assert not live, live
+    if funding.exists():
+        live = [ln for ln in funding.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+        assert live
+        assert not any("USERNAME" in ln for ln in live), live

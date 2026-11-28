@@ -23,14 +23,14 @@ def test_compaction_wait_uses_the_server_prompt_count(tmp_path):
 
     def compact(*a, **kw):
         r = real_compact(*a, **kw)
-        state["after"] = agent.context_tokens() + 1200  # more than 10 % of the 9K window above the estimate
+        state["after"] = agent.context_tokens() + 1200  # more than 10 % of the 10K window above the estimate
         return r
 
     agent.compact = compact
     assert agent.run_turn("four").ok
     wait.append(agent._compact_retry_at)
     assert len([m for m, _ in b.requests if is_summary_request(m)]) == 1
-    assert agent._compact_retry_at == state["after"] + 900  # COMPACT_RETRY_GROWTH: 10 % of the window
+    assert agent._compact_retry_at == state["after"] + 1000  # COMPACT_RETRY_GROWTH: 10 % of the window
     assert agent.run_turn("five").ok
     assert len([m for m, _ in b.requests if is_summary_request(m)]) == 1
 

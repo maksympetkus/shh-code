@@ -1,6 +1,7 @@
 """Project instructions from AGENTS.md, SHH.md and SHH.local.md files.
 
-Read at startup (code mode only), in this order, and concatenated:
+Read at startup (code mode only), and again at every compaction (Agent.reload_instructions, with the same load()
+and the same scope, so edits made during the session apply from then on), in this order, and concatenated:
 
   1. the user level, ~/.shh (SHH_HOME when set): AGENTS.md, SHH.md, SHH.local.md;
   2. each directory from the project root down to the current directory, outer first. The project root is the
@@ -31,7 +32,7 @@ SNAPSHOT_MAX_SECONDS), and a file that is not in it, or no longer matches it, is
 session"), so nothing the model writes can become instructions. When the walk was cut short, a file it did not reach
 is not loaded either. One snapshot is kept per directory for the whole run (a /mode switch back to code mode does
 not take a new one, and does not read the startup files again either: cli._load_instructions reuses the run's first
-reading).
+reading; only a compaction reads them again).
 
 Imports. A line that holds nothing but @path (up to three spaces of indent, no spaces in the path) is replaced,
 in place, by the text of that file, between "[imported from ...]" and "[end of ...]" lines. The path is
@@ -73,6 +74,7 @@ from pathlib import Path
 from .cachesalt import config_dir
 from .keyfile import is_key_file
 from .settings import display_path
+from .usage import approx_tokens
 
 FILE_NAME = "AGENTS.md"  # the one /init writes
 LOCAL_NAME = "SHH.local.md"
@@ -293,7 +295,7 @@ class _Loader:
         if depth > MAX_IMPORT_DEPTH:
             return skip(f"imports nest at most {MAX_IMPORT_DEPTH} deep")
         if self.used >= self.max_chars:
-            return skip(f"the instructions already reach the {self.max_chars}-character cap")
+            return skip(f"the instructions already reach their cap of {approx_tokens(self.max_chars)}")
         if not os.path.lexists(target):
             return skip("no such file")
         real = os.path.realpath(target)
@@ -447,10 +449,52 @@ def load(cwd: str | os.PathLike | None = None, max_chars: int = MAX_CHARS, *, sc
     if len(text) > max_chars:
         total = len(text)
         text = text[:max_chars].rstrip() + f"\n\n[instructions truncated: showed {max_chars} of {total} characters]"
-        out.warnings.append(f"warning: the instruction files hold {total} characters; only the first {max_chars} "
-                            "are used")
+        out.warnings.append(f"warning: the instruction files hold {approx_tokens(total)}; only the first "
+                            f"{approx_tokens(max_chars)} are used")
     out.text = text
     return out
+
+
+# ---------------------------------------------------------------- reloading at compaction
+
+_HEAD_RE = re.compile(r"^# Instructions from (.+) \(" + re.escape(PRECEDENCE_NOTE) + r"\)$", re.MULTILINE)
+_IMPORT_SPAN_RE = re.compile(r"^\[imported from (.+)\]\n(.*?)\n\[end of \1\]$", re.MULTILINE | re.DOTALL)
+
+
+def file_sections(text: str | None) -> dict[str, str]:
+    """Path (as its header or import line names it) -> that file's own text, in a text load() made: each top-level
+    file's section, with the text of what it imports taken out into the imported file's own entry."""
+    out: dict[str, str] = {}
+    if not text:
+        return out
+
+    def strip(body: str) -> str:
+        def one(m: re.Match) -> str:
+            out.setdefault(m.group(1), strip(m.group(2)))
+            return f"[imported from {m.group(1)}]"
+        return _IMPORT_SPAN_RE.sub(one, body)
+
+    heads = list(_HEAD_RE.finditer(text))
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(text)
+        out.setdefault(m.group(1), strip(text[m.end():end]))
+    return out
+
+
+def reload_changes(old: str | None, new: str | None, cwd: str | os.PathLike) -> list[str]:
+    """What changed between two readings of the instructions, file by file ("AGENTS.md changed", "SHH.local.md
+    added", "../SHH.md removed"), in reading order with removals last; [] when the text is the same."""
+    if (old or "") == (new or ""):
+        return []
+    here = Path(os.path.realpath(cwd))
+    a, b = file_sections(old), file_sections(new)
+
+    def name(p: str) -> str:
+        return _display(Path(os.path.expanduser(p)), here)
+
+    changes = [f"{name(p)} {'added' if p not in a else 'changed'}" for p in b if p not in a or a[p] != b[p]]
+    changes += [f"{name(p)} removed" for p in a if p not in b]
+    return changes or ["the text changed"]
 
 
 # ---------------------------------------------------------------- lazy loads below the current directory

@@ -371,6 +371,8 @@ class PromptReader:
 
         self.slash = slash or SlashCommands()
         self.erases = erase_when_done  # the REPL shows the message again itself (ui.user_message)
+        # the prompt shown instead while the line starts with "!" (a shell command, usershell.py); None: no switch
+        self.shell_prompt: str | None = None
         self.history = InMemoryHistory()
         self.session: PromptSession[str] = PromptSession(
             history=self.history,
@@ -483,7 +485,13 @@ class PromptReader:
             # typed during the turn would otherwise come back without its menu
             buffer.start_completion(select_first=False)
 
-        text = self.session.prompt(ANSI(prompt), prompt_continuation=continuation_fn, default=default,
+        shell = ANSI(self.shell_prompt) if self.shell_prompt is not None else None
+        plain = ANSI(prompt)
+
+        def message():
+            return shell if shell is not None and buffer.text.startswith("!") else plain
+
+        text = self.session.prompt(message, prompt_continuation=continuation_fn, default=default,
                                    pre_run=open_menu if default.startswith("/") else None)
         return text.replace("\r\n", "\n").replace("\r", "\n")
 

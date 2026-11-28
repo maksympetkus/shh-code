@@ -197,7 +197,8 @@ def test_turn_limit(tmp_path):
         "loop forever": [("still looking", [tc("Glob", f"g{i}", pattern="*")]) for i in range(5)],
     }, max_agent_turns=3)
     assert agent.run_turn("go").status == "done"
-    assert len(requests_of(b, "loop forever")) == 3
+    # three rounds, then one request without tools for the report (its tool call is not run)
+    assert len(requests_of(b, "loop forever")) == 4 and requests_of(b, "loop forever")[3][2] is None
     result = next(m for m in requests_of(b, "go")[1][1] if m["role"] == "tool")["content"]
     assert result.startswith("[error] stopped at turn limit") and "all 3 turns" in result and "still looking" in result
 

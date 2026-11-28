@@ -168,9 +168,10 @@ def apply_old_descriptions(tools: dict) -> dict:
         if snap is None:
             out[name] = tool
             continue
+        # a parameter added since (TodoWrite's "now") is left out, as the old arm never offered it
         params = [dataclasses.replace(p, description=_old_param(snap, static.get(name), p))
-                  if p.name in snap["params"] and _old_param(snap, static.get(name), p) != p.description else p
-                  for p in tool.params]
+                  if _old_param(snap, static.get(name), p) != p.description else p
+                  for p in tool.params if p.name in snap["params"]]
         desc = snap["description"] if snap["description"] != tool.description else tool.description
         out[name] = dataclasses.replace(tool, description=desc, params=params)
     return out
@@ -193,8 +194,9 @@ def old_make_tools(real_make):
     return make_tools
 
 
-def old_build_system_prompt(cwd=None, tools=None, *, native=False, main=True):
-    """e45c85e's builder behind today's signature (`main` did not exist then: every agent got the same text)."""
+def old_build_system_prompt(cwd=None, tools=None, *, native=False, main=True, user_shell=False):
+    """e45c85e's builder behind today's signature (`main` and `user_shell` did not exist then: every agent got the
+    same text)."""
     return old_prompt_module().build_system_prompt(cwd, tools, native=native)
 
 

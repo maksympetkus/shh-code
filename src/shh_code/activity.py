@@ -28,6 +28,7 @@ import unicodedata
 from dataclasses import dataclass
 
 from .backends.base import SEND, THINK, VERIFY, WAIT, WRITE
+from .usage import approx_tokens
 
 SEALED, LOCAL = "sealed", "local"
 WEB = "web"  # status phase of a WebSearch/WebFetch network step; detail "<op>:<route>[:<state>]" (webtools.py)
@@ -79,7 +80,7 @@ def model_activity(backend, phase: str, count: int | None = None) -> Activity | 
     if verb is None or backend is None:
         return None
     if phase == THINK and count:
-        verb += f" ({count / 1000:.1f}k chars)" if count >= 1000 else f" ({count} chars)"
+        verb += f" ({approx_tokens(count)})"
     report = getattr(backend, "last_report", None)
     if report is None or not getattr(report, "ok", False) or not getattr(backend, "session_active", False):
         return None

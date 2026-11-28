@@ -133,7 +133,8 @@ def test_import_size_cap_shared(tmp_path):
     (tmp_path / "SHH.md").write_text("x" * 50 + "\n@big.md\n@late.md")
     got = instructions.load(tmp_path, max_chars=200)
     assert "LATE" not in got.text and "[instructions truncated: showed 200 of" in got.text
-    assert any("200-character cap" in w for w in got.warnings)
+    assert any("their cap of ~50 tokens" in w for w in got.warnings)
+    assert any("hold ~" in w and "only the first ~50 tokens are used" in w for w in got.warnings)
     assert "late.md" not in got.loaded
 
 

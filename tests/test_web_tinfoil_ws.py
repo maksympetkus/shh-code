@@ -76,7 +76,7 @@ def services(doc, *, latest=None):
     def latest_release(repo, http):
         return provenance.Release((latest or {}).get(repo) or tags[repo], None, "api.github.com")
 
-    def latest_platform(http):
+    def latest_platform(http, tag):
         return provenance.Release((latest or {}).get(tfa.PLATFORM_REPO) or plat["tag"], plat["digest"],
                                   "api.github.com")
 
@@ -84,6 +84,7 @@ def services(doc, *, latest=None):
         raise AssertionError("NRAS must not be asked about a CPU-only enclave")
     svc = tfa.Services(http=None, now=lambda: NOW, dsse=fake_dsse, latest_release=latest_release,
                        latest_platform=latest_platform,
+                       plain_line_release=lambda repo, like, http: latest_release(repo, http),
                        line_releases=lambda repo, top, http: [provenance.Release(top, None, "api.github.com")],
                        dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok"),
                        nras_verify=no_nras)

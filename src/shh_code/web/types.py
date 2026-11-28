@@ -64,6 +64,31 @@ class NeedsProxyDNS(WebBlocked):
         self.proxy = proxy
 
 
+UNREACHABLE = "unreachable"  # the kind of FirewallBlocked for a refused or reset connection (any firewall)
+
+# FirewallBlocked.how: which firewall said no, as far as we can tell
+SBX = "sbx"                # an sbx sandbox's policy: "Blocked by network policy: domain <host>" (default deny, local)
+SBX_APPROVAL = "approval"  # an sbx sandbox waiting for the user's approval: "Approval required for <host>:<port>."
+ORG = "org"                # a corporate or system policy (the sbx body says so): not the user's to change with sbx
+PROXY = "proxy"            # a proxy refused the CONNECT (403) or answered with its own certificate; no body read
+GENERIC = "generic"        # the connection was refused or reset: maybe a firewall, maybe the site
+
+
+class FirewallBlocked(WebError):
+    """A proxy or firewall stopped a local web request before anything of the page was read. `host` is the
+    host we asked for (never a name taken from the proxy's answer), `how` one of SBX, SBX_APPROVAL, ORG,
+    PROXY, GENERIC, and `origin`, `detail`, `rule` the sbx proxy's own lines when it sent them (for the
+    user's screen only, shown escaped). `approval` is the review command an sbx approval answer named, when
+    it is one of ours (localfetch.APPROVAL_COMMAND). The tool layer offers a retry after the user has allowed
+    the host (webtools.blocked_choice); the model gets fixed text built from `host` and `how` only."""
+
+    def __init__(self, message: str, host: str, how: str, *, origin: str = "", detail: str = "", rule: str = "",
+                 approval: str = "", sent: bool = False) -> None:
+        super().__init__(message, kind=UNREACHABLE if how == GENERIC else NETWORK_POLICY, sent=sent)
+        self.host, self.how = host, how
+        self.origin, self.detail, self.rule, self.approval = origin, detail, rule, approval
+
+
 class NotConfigured(WebError):
     """The chosen backend has no provider configured (e.g. local search without SearXNG or Brave). Its
     messages are fixed text of ours, so the model may see them."""

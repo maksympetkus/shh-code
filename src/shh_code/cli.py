@@ -40,6 +40,7 @@ with it is a usage error (exit 2). /voice on|off switches it in either mode.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import dataclasses
 import os
@@ -57,15 +58,16 @@ from .agent import (
     OUTDATED_NEXT,
     PERMISSION_EXIT,
     VERIFICATION_NEXT,
-    connection_dropped,
     policy_outdated,
 )
 from .backends.base import IDLE, MODELS, AttestationReport, Backend, BackendError, ProviderRefusal, VerificationError
 from .backends.sampling import EFFORTS, reasoning_params
 from .banner import Notice, Row, Startup
+from .historysearch import earlier_messages
 from .lineinput import clear_history, prompt_input, read_message, set_prefill, setup_readline, stdin_pending
 from .status import StatusLine
 from .ui import UI
+from .usage import approx_tokens
 
 if TYPE_CHECKING:
     from .backends.pool import ModelSessions
@@ -133,7 +135,7 @@ HELP_TEXT = """Commands:
   /rename <title>  rename this session
   /audit           this session's per-turn verification records
   /usage           tokens in/out/cached per agent for the last turn and the session, context use and cost
-  /todos           the main agent's todo list and those of recent sub-agents
+  /todos, /plan    the main agent's todo list and those of recent sub-agents
   /model [NAME]    list the models, or attest NAME and switch to it (saved as your default
                    unless --session-only is added)
   /effort [LEVEL]  show or set the reasoning effort: low, medium, high, off or default
@@ -162,13 +164,15 @@ HELP_TEXT = """Commands:
   /add-dir [PATH]  list the directories the file tools may use, or add PATH for this session (like
                    --add-dir); anywhere else they ask first, and sensitive paths are always refused
   # TEXT           save TEXT as a memory (asks project or user; no model call)
+  ! COMMAND        run COMMAND yourself in your own shell in the project directory (code mode; not
+                   sandboxed, nothing asked); its output joins the conversation with your next message
   /exit, /quit     leave (Ctrl-D works too)
 Typing / at the start of the prompt lists the commands as you type (arrows choose, Tab or Enter
 takes one); Tab also completes their arguments (model names, effort levels, session ids, ...).
 Multi-line messages: end a line with \\ to go on with the next one (Enter right after a \\ breaks
 the line there, mid-line too), press Alt-Enter for a new line, or paste several lines (a paste is
 one message; Enter sends it). Ctrl-C drops a message being written; Ctrl-D sends a multi-line one.
-Commands and # only count on a one-line message.
+Commands, # and ! only count on a one-line message.
 Esc or Ctrl-C cancels the response in progress (Esc at a permission question answers no, Ctrl-C
 there cancels the turn); keys typed while a reply is in progress start the next prompt.
 While voice speaks a reply, these keys control it as long as nothing has been typed on the line
@@ -771,7 +775,7 @@ def _main(args: argparse.Namespace, ui: UI, outcome: OneShot | None) -> int:
         data, total = read_piped_stdin()
         args.prompt = prompt_with_stdin(args.prompt, data, total)
         if total > len(data):
-            ui.warn(f"stdin truncated: only the first {len(data)} of {total} characters are sent")
+            ui.warn(f"stdin truncated: only the first {approx_tokens(len(data))} of {approx_tokens(total)} are sent")
         if not args.prompt.strip():
             ui.error("error: -p needs a prompt: the one given is empty and nothing was piped in")
             return EXIT_USAGE
@@ -1218,7 +1222,8 @@ def _run(args: argparse.Namespace, backend: Backend, ui: UI, *, store=None, load
                   max_iterations=args.max_turns, max_agent_turns=args.subagent_max_turns,
                   verbose=args.verbose, sessions=pool, project_instructions=instructions,
                   effort=effort, on_compaction=on_compaction, memory=memory, mode=mode, web=web,
-                  lazy_instructions=lazy)
+                  lazy_instructions=lazy, steps=_steps_setting(ui, mode),
+                  history_search=_history_search_setting(ui, mode))
     _attach_memory(agent, memory, memory_off)
     print_mode(ui, agent)
     if permissions.auto and not oneshot:  # what --auto lets through here, and what it still asks
@@ -1360,6 +1365,28 @@ def _load_instructions(ui: UI, mode: str, scope=None, *, startup: bool = False):
     if hint:
         _notice(ui, hint, legacy=ui.info)
     return instructions.text, tree
+
+
+def _steps_setting(ui: UI, mode: str) -> bool:
+    """settings "steps": whether the model gets the Steps tool (ordered steps). A bad value warns and leaves it off."""
+    from .instructions import find_project_root
+
+    try:
+        return settings.steps_enabled(None if mode == CHAT else find_project_root())
+    except settings.SettingsError as e:
+        _notice(ui, f"warning: {e}; the Steps tool is off for this run")
+        return False
+
+
+def _history_search_setting(ui: UI, mode: str) -> bool:
+    """settings "history_search": whether the model gets SearchHistory. A bad value warns and leaves it off."""
+    from .instructions import find_project_root
+
+    try:
+        return settings.history_search_enabled(None if mode == CHAT else find_project_root())
+    except settings.SettingsError as e:
+        _notice(ui, f"warning: {e}; SearchHistory is off for this run")
+        return False
 
 
 def _attach_memory(agent, memory, memory_off: str | None) -> None:
@@ -1521,7 +1548,8 @@ def _start_recording(args, agent, ui: UI, store, loaded, report: AttestationRepo
         if loaded.warning:
             _notice(ui, f"warning: {loaded.warning}")
         try:
-            agent.restore(loaded.messages, loaded.todos)
+            agent.restore(loaded.messages, loaded.todos, loaded.subagent_summaries, loaded.todos_now,
+                      earlier=earlier_messages(loaded))
             _restore_web_taint(agent, loaded)
         except ValueError as e:
             writer.close()
@@ -1577,13 +1605,25 @@ def repl(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str] | None
                 pending = stdin_pending  # a paste without bracketed paste arrives as lines already waiting
             if esc_interrupt_setting():
                 watcher = escwatch.make_watcher()  # Esc stops a turn like Ctrl-C (None without a terminal)
+    queue = None
+    if watcher is not None and getattr(agent, "depth", 0) == 0:
+        from .msgqueue import MessageQueue
+
+        queue = MessageQueue(_is_command)  # Enter during a turn queues the line (msgqueue.py)
+        watcher.queue = queue
+        with contextlib.suppress(AttributeError):
+            agent.queued = queue.take_messages
     escwatch.install(watcher)
     try:
-        return _repl_loop(agent, ui, interactive, input_fn, sessions, pending, watcher is not None, read_line)
+        return _repl_loop(agent, ui, interactive, input_fn, sessions, pending, watcher is not None, read_line,
+                          queue)
     finally:
         clear_history()  # the prompts typed here are not kept in memory past the REPL either
         lineinput.detach_external()
         escwatch.install(None)
+        if queue is not None:
+            with contextlib.suppress(AttributeError):
+                agent.queued = None
         if watcher is not None:
             watcher.stop()
 
@@ -1681,8 +1721,38 @@ def esc_interrupt_setting() -> bool:
         return True  # the bad file is reported where settings are resolved at startup
 
 
+def _queued_backlog(entries: list[str]) -> list[str]:
+    """What was queued during the turn just ended, in the order it runs: the commands as typed, then the plain
+    messages, which go as one message (_next_queued), so a queued "!" command's output goes along with them."""
+    return [e for e in entries if _is_command(e)] + [e for e in entries if not _is_command(e)]
+
+
+def _next_queued(backlog: collections.deque[str]) -> str:
+    """The next line from the backlog: a command, or all the queued messages as one (msgqueue.delivery_text).
+    The backlog keeps the entries as typed until then, so a stop before this puts them back unchanged."""
+    from .msgqueue import delivery_text
+
+    first = backlog.popleft()
+    if _is_command(first):
+        return first
+    messages = [first]
+    while backlog and not _is_command(backlog[0]):
+        messages.append(backlog.popleft())
+    return delivery_text(messages)
+
+
+def _not_sent(ui: UI, backlog, queue) -> None:
+    """A queued /exit: say what was queued after it and is not being sent or run."""
+    left = list(backlog) + (queue.take_all() if queue is not None else [])
+    backlog.clear()
+    if left:
+        ui.warn(f"Not sent or run (queued with /exit): {len(left)} item{'s' if len(left) != 1 else ''}.")
+        for item in left:
+            ui.line(item, "dim")
+
+
 def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str], sessions, pending,
-               esc: bool, read_line: Callable[[str, str], str] | None = None) -> int:
+               esc: bool, read_line: Callable[[str, str], str] | None = None, queue=None) -> int:
     from .banner import glyphs, hint
 
     ui.info(hint(esc, glyphs(getattr(ui, "utf8", True))))  # "  /help commands · Esc stops a reply · Ctrl-D exits"
@@ -1692,22 +1762,35 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
     # it is, prompt and continuation lines included, and it is not redrawn: counting the rows it took (wrapped
     # lines, a paste, a terminal resized meanwhile) cannot be done reliably enough to overwrite them safely
     erased = bool(getattr(read_line, "erases", False))
+    # the main prompt on readline takes the type-ahead as its starting text; questions never do
+    main_input = lineinput.main_input if input_fn is prompt_input else input_fn
+    # queued during a turn, run before the next prompt; kept on the queue so a stop can take it back
+    backlog: collections.deque[str] = queue.backlog if queue is not None else collections.deque()
     while True:
         if interactive:
             ui.gap()  # a blank line between turns, and before the prompt after a command's output
-        saved_tty = _tty_state() if interactive and read_line is not None else None
+        if not backlog and queue is not None and len(queue):
+            backlog.extend(_queued_backlog(queue.take_all()))
+        from_queue = bool(backlog)
+        saved_tty = _tty_state() if interactive and read_line is not None and not from_queue else None
         try:
-            if interactive:
+            if from_queue:
+                line = _next_queued(backlog)
+            elif interactive:
                 with ui.status.paused():  # nothing may draw over the prompt while it is being edited
                     if read_line is not None:
                         run_above = getattr(read_line, "run_above", None)
                         # other threads' lines (a voice error, say) go above the prompt, not into it
                         gate = ui.foreign_writes(run_above) if run_above is not None and hasattr(
                             ui, "foreign_writes") else contextlib.nullcontext()
+                        if hasattr(read_line, "shell_prompt"):  # "!" at the start shows shell mode
+                            offered = getattr(agent, "user_shell_offered", None)
+                            read_line.shell_prompt = (ui.style("! ", "bold", "yellow")
+                                                      if callable(offered) and offered() else None)
                         with gate:
                             line = read_line(ui.style("› ", "bold"), ui.style("… ", "dim"))
                     else:
-                        line = read_message(input_fn, ui.style("› ", "bold"), ui.style("… ", "dim"),
+                        line = read_message(main_input, ui.style("› ", "bold"), ui.style("… ", "dim"),
                                             pending=pending)
             else:
                 line = input_fn("")
@@ -1734,9 +1817,16 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
             setup_readline(_readline_completer(_slash_commands(agent, sessions)))
             continue
         text = line.strip()
-        if interactive and not erased:
+        if from_queue:  # shown the way a message typed at the prompt is
+            if "\n" not in text and _is_command(text):
+                ui.echo(text)
+            else:
+                ui.user_message(text)
+        elif interactive and not erased:
             ui.typed()  # readline left the message on screen as typed
-        if text and erased:
+        if from_queue:
+            pass
+        elif text and erased:
             if "\n" not in text and _is_command(text):
                 ui.echo(text)
             else:
@@ -1760,10 +1850,16 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
             last_status = _turn(agent, ui, text) or last_status
             continue
         if text in ("/exit", "/quit"):
+            _not_sent(ui, backlog, queue)
             return EXIT_OK
         sealed_refusal = _sealed_refusal(text, sessions)
         if sealed_refusal:
             ui.warn(sealed_refusal)
+            continue
+        if text.startswith("!"):
+            if from_queue:
+                lineinput.discard_pending()  # keys typed since the turn ended are not the command's input
+            _shell_command(text, agent, ui, interactive)
             continue
         if text.startswith("#"):
             from .memory_cli import quick_add
@@ -1777,7 +1873,7 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
         if text == "/usage":
             ui.line(agent.usage.table())
             continue
-        if text == "/todos":
+        if text in ("/todos", "/plan"):
             ui.line(agent.todo_report())
             continue
         if text == "/clear":
@@ -1857,17 +1953,56 @@ def _sealed_refusal(text: str, sessions) -> str:
 
 
 def _is_command(text: str) -> bool:
-    """Whether _repl_loop takes this line as a command (or a "#" memory) rather than a message to send:
+    """Whether _repl_loop takes this line as a command (a "#" memory, a "!" shell command) rather than a message:
     multi-line text is always a message, and so is "/..." with a space unless it names a command."""
     if "\n" in text:
         return False
-    if text.startswith("#"):
+    if text.startswith(("#", "!")):
         return True
     if not text.startswith("/"):
         return False
     from .commands import COMMANDS
 
     return " " not in text or text.split(" ", 1)[0] in {name for name, _ in COMMANDS} | {"/exit", "/quit"}
+
+
+def _shell_command(text: str, agent, ui: UI, interactive: bool) -> None:
+    """"! <command>": run it in the user's own shell and put it, scrubbed, into the conversation (usershell.py)."""
+    from . import usershell
+    from .ui import sanitize_line
+
+    if getattr(agent, "mode", CODE) == CHAT:
+        ui.warn(usershell.CHAT_REFUSAL)
+        return
+    offered = getattr(agent, "user_shell_offered", None)
+    if callable(offered) and not offered():  # --sealed (refused before this already), or not the main agent
+        from .sealed import command_refusal
+
+        ui.warn(command_refusal("!") or "! is not available here; nothing was run.")
+        return
+    command = usershell.parse(text) or ""
+    if not command:
+        ui.info(usershell.USAGE)
+        return
+    ui.info(f"$ {sanitize_line(command)}")
+    with ui.status.paused():
+        r = usershell.run(command, Path(agent.cwd), ui.out,
+                          terminal=usershell.terminal_fd() if interactive else None)
+    ui.typed()  # the command wrote to the screen itself
+    if r.error:
+        ui.warn(f"Not run: {r.error}.")
+    elif r.interrupted:
+        ui.warn(f"stopped (exit {r.exit_code})")
+    elif r.exit_code:
+        ui.warn(f"exit {r.exit_code}")
+    scrubbed = usershell.scrub(r)
+    agent.add_user_shell(usershell.block(r, scrubbed))
+    if scrubbed.withheld:
+        ui.warn(f"Kept from the model: {'; '.join(scrubbed.withheld)}. Your screen above shows the output as it was.")
+    if not getattr(agent, "user_shell_told", False):
+        agent.user_shell_told = True
+        ui.info("Added to the conversation: the model sees it with your next message. It ran in your own shell, "
+                "not in the sandbox.")
 
 
 def _active_voice(sessions):
@@ -1884,14 +2019,16 @@ def _turn(agent, ui: UI, text: str) -> str | None:
     new_turn = getattr(getattr(agent, "speech", None), "new_turn", None)
     if callable(new_turn):
         new_turn()  # what this turn says is what /replay repeats
+    stopped = True  # also on an exception: nothing queued is sent or run after it
     try:
         with escwatch.during_turn(esc, getattr(ui, "status", None)):
             result = agent.run_turn(text)
+        stopped = result.status not in QUEUE_GOES_ON
     except KeyboardInterrupt:
         ui.warn(escwatch.NOTICE if esc.fired else "Cancelled.")
         return None
     finally:
-        _keep_typeahead(ui, esc)
+        _keep_typeahead(ui, esc, stopped=stopped)
     if esc.fired and not getattr(agent, "cancel_noticed", False):  # the agent's own notice already says it
         ui.warn(escwatch.NOTICE)
     if result.status == "verification_failed":
@@ -1899,7 +2036,9 @@ def _turn(agent, ui: UI, text: str) -> str | None:
         if getattr(result, "outdated", False):
             ui.warn(OUTDATED_NEXT)
         else:
-            ui.warn(DROP_NEXT if getattr(result, "dropped", False) else VERIFICATION_NEXT)
+            ui.warn(VERIFICATION_NEXT)
+    elif result.status == "backend_error" and getattr(result, "dropped", False):
+        ui.warn(DROP_NEXT)  # the network, not the enclave: the agent has said the partial reply was discarded
     return result.status
 
 
@@ -2049,10 +2188,34 @@ def _effort_command(rest: str, agent, ui: UI, sessions: Sessions | None) -> None
     _save_default(ui, sessions, "effort", value, session_only)
 
 
-def _keep_typeahead(ui: UI, esc: escwatch.Turn) -> None:
-    """What was typed during the turn starts the next prompt (or, where readline cannot do that, a note)."""
-    if esc.typeahead and not set_prefill(esc.typeahead):
+# turn endings after which what was queued during the turn is sent and run (msgqueue.py); after any other
+# (Ctrl-C, Esc, a denial, a failed verification, an error) it goes into the next prompt's buffer instead
+QUEUE_GOES_ON = frozenset({"done", "max_iterations"})
+
+
+def _keep_typeahead(ui: UI, esc: escwatch.Turn, *, stopped: bool = False) -> None:
+    """What was typed during the turn starts the next prompt (or, where readline cannot do that, a note).
+    `stopped`: the turn did not end normally, so the queue (msgqueue.py) joins it there, unsent, in order."""
+    watcher = escwatch.current()
+    queue = getattr(watcher, "queue", None)
+    queued: list[str] = []
+    if stopped and queue is not None:  # what was still to run from an earlier turn's queue, then this turn's
+        queued = list(queue.backlog) + queue.take_all()
+        queue.backlog.clear()
+    texts = queued + ([esc.typeahead] if esc.typeahead else [])
+    if not texts:
+        return
+    text = ("\n" if lineinput.prefill_is_external() else " ").join(texts)  # readline's line has no newlines
+    if not set_prefill(text):
         ui.info("(text typed during the turn was dropped: this line editor cannot put it on the prompt)")
+        if queued:  # never lose what was queued: show it, to copy
+            ui.warn(f"Not sent: {len(queued)} queued item{'s' if len(queued) != 1 else ''}.")
+            for item in queued:
+                ui.line(item, "dim")
+    elif queued:
+        n = len(queued)
+        ui.info(f"{n} queued message{'s' if n != 1 else ''} not sent; {'they are' if n != 1 else 'it is'} on the "
+                "prompt to edit or send.")
 
 
 def _compact_command(rest: str, agent, ui: UI) -> None:
@@ -2062,15 +2225,17 @@ def _compact_command(rest: str, agent, ui: UI) -> None:
     new_turn = getattr(getattr(agent, "speech", None), "new_turn", None)
     if callable(new_turn):
         new_turn()  # what this turn says is what /replay repeats
+    stopped = True
     try:
         with escwatch.during_turn(esc, getattr(ui, "status", None)):
             result = agent.compact(rest or None)
+        stopped = result.status != "done"
     except KeyboardInterrupt:
         ui.warn((escwatch.NOTICE if esc.fired else "Cancelled") + "; the conversation is unchanged.")
         return
     finally:
         ui.set_status(IDLE)
-        _keep_typeahead(ui, esc)
+        _keep_typeahead(ui, esc, stopped=stopped)
     note = result.note[:1].upper() + result.note[1:]
     if result.status == "done":
         if note:
@@ -2081,7 +2246,7 @@ def _compact_command(rest: str, agent, ui: UI) -> None:
         if policy_outdated(result.error or ""):
             ui.warn(OUTDATED_NEXT)
         else:
-            ui.warn(DROP_NEXT if connection_dropped(result.error or "") else VERIFICATION_NEXT)
+            ui.warn(VERIFICATION_NEXT)  # a dropped connection is a backend error, never a verification failure
     elif result.status == "provider_refused" and result.error is not None:
         agent.report_refusal(result.error)
         ui.info("Not compacted; the conversation is unchanged.")
@@ -2559,6 +2724,7 @@ def _session_command(command: str, rest: str, agent, ui: UI, interactive: bool, 
         ui.check(True, f"verified {where} (attested {fmt_age(age)} ago)" if age is not None
                  else f"verified {where} (attested earlier in this run)")
     old_history, old_todos, old_sub_todos = list(agent.history), agent.todos.items(), dict(agent.sub_todos)
+    old_todos_now = agent.todos.now
     # restore() raises its ValueError before it resets anything, and open_append fails before restore() runs, so
     # a failed resume leaves the old conversation's records in place; putting this copy back is only a guard
     old_protected = dict(agent._protected)
@@ -2568,14 +2734,15 @@ def _session_command(command: str, rest: str, agent, ui: UI, interactive: bool, 
         loaded = writer.loaded
         if loaded.warning:
             ui.warn(f"warning: {loaded.warning}")
-        agent.restore(loaded.messages, loaded.todos)
+        agent.restore(loaded.messages, loaded.todos, loaded.subagent_summaries, loaded.todos_now,
+                      earlier=earlier_messages(loaded))
         _restore_web_taint(agent, loaded)
     except (ValueError, SessionError) as e:
         if writer is not None:
             writer.close()
         agent.history = old_history
         agent.sync_lazy_instructions()
-        agent.todos.replace(old_todos)
+        agent.todos.replace(old_todos, old_todos_now)
         agent.sub_todos.clear()
         agent.sub_todos.update(old_sub_todos)
         agent._protected = old_protected

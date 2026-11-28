@@ -748,6 +748,7 @@ class LoadedSession:
     usage: list[dict] = field(default_factory=list)
     audits: list[dict] = field(default_factory=list)
     todos: list | None = None
+    todos_now: str | None = None  # the todo list's "now" note
     # what was said over the whole session, for showing it: every message in order (those a compaction
     # replaced included) with {"type": "compaction" | "model_switch", ...} markers in between
     transcript: list[dict] = field(default_factory=list)
@@ -827,6 +828,7 @@ def _digest_records(sid: str, path: Path, mode: str, records: list[dict]) -> Loa
             out.title = body["title"]
         elif t == "todos":
             out.todos = body.get("todos")
+            out.todos_now = body.get("now") if isinstance(body.get("now"), str) else None
         elif t == "compaction":
             kept = [dict(m) for m in body["kept"]]
             summary = dict(body["summary_message"])

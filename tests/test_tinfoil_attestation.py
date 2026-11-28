@@ -83,11 +83,14 @@ def services(doc, *, latest=None, platform_latest=None, dsse=None, kds=None, gpu
         assert repo != tfa.PLATFORM_REPO, "platform releases are looked up by latest_platform"
         return provenance.Release(latest or tags[repo], None, source)
 
-    def latest_platform(http):
+    def latest_platform(http, tag):
         return provenance.Release(platform_latest or plat["tag"], plat["digest"], source)
     svc = tfa.Services(
         http=None, now=lambda: NOW, dsse=dsse or fake_dsse(),
         latest_release=latest_release, latest_platform=latest_platform,
+        # a plain line's latest comes from its list; here the same answer as the "latest" flag
+        # (whatever svc.latest_release a test sets: looked up when asked)
+        plain_line_release=lambda repo, like, http: svc.latest_release(repo, http),
         # the release list of the line holds only the latest, so an enclave on anything else runs a withdrawn one
         line_releases=lambda repo, top, http: [provenance.Release(top, None, source)],
         dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok") if dcap_ok
@@ -573,7 +576,7 @@ def test_platform_tag_must_be_a_stable_platform_release(tag):
 def test_platform_release_asset_digest_must_match():
     doc, nonce = load("v3_tdx_deepseek")
     svc = services(doc)
-    svc.latest_platform = lambda http: provenance.Release("platform-v0.1.1", "00" * 32, "api.github.com")
+    svc.latest_platform = lambda http, tag: provenance.Release("platform-v0.1.1", "00" * 32, "api.github.com")
     expect_fail(doc, nonce, DEEPSEEK, svc, "platform endorsements (Sigstore)",
                 "platform-endorsements-classic.json of release platform-v0.1.1 has a different digest")
 

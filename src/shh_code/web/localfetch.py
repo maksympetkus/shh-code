@@ -77,7 +77,20 @@ import httpcore
 import httpx
 
 from .htmltext import html_to_text
-from .types import NETWORK_POLICY, FetchedPage, NeedsProxyDNS, RedirectElsewhere, WebBlocked, WebError
+from .types import (
+    GENERIC,
+    NETWORK_POLICY,
+    ORG,
+    PROXY,
+    SBX,
+    SBX_APPROVAL,
+    FetchedPage,
+    FirewallBlocked,
+    NeedsProxyDNS,
+    RedirectElsewhere,
+    WebBlocked,
+    WebError,
+)
 
 MAX_REDIRECTS = 5
 READ_SLICE = 10.0  # the longest a single connect or read may block, so the overall deadline holds within this
@@ -533,6 +546,9 @@ def _hop(current: str, hop: int, hop_http: bool, requested: str, www_hops: list[
         except httpx.ProxyError as e:  # the proxy answered the CONNECT with an error status
             raise _connect_refused(host, proxy or "", e) from None
         except httpx.HTTPError as e:
+            cut = connection_cut(host, e, via)
+            if cut is not None:
+                raise cut from None
             msg = str(e)
             if "CERTIFICATE_VERIFY_FAILED" in msg:
                 if proxy and any(m in msg for m in _UNKNOWN_ISSUER):
@@ -641,8 +657,8 @@ def _raw(r: httpx.Response) -> Iterable[bytes]:
     yield from r.iter_raw()
 
 
-def _first_line(r: httpx.Response, deadline: float, clock: Callable[[], float]) -> str:
-    """The first non-empty line of a short error body (at most 2 KB read), for the user's screen only."""
+def _short_body(r: httpx.Response, deadline: float, clock: Callable[[], float]) -> str:
+    """A short error body (at most 2 KB read) as text, for the user's screen and policy_block only."""
     if r.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
         return ""
     data = b""
@@ -653,14 +669,92 @@ def _first_line(r: httpx.Response, deadline: float, clock: Callable[[], float]) 
                 break
     except httpx.HTTPError:
         pass
-    text = data[:2048].decode("utf-8", errors="replace")
-    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
-    return line[:200]
+    return data[:2048].decode("utf-8", errors="replace")
+
+
+def _first_line(text: str) -> str:
+    """The first non-empty line of a short error body, cut to 200 characters."""
+    return next((ln.strip() for ln in text.splitlines() if ln.strip()), "")[:200]
+
+
+# --- refusals by a proxy or firewall --------------------------------------------------------------------
+# An sbx sandbox's proxy answers a domain it does not let through with HTTP 403 and a short plain-text body,
+# over its own TLS for https (its "Docker Sandboxes Proxy CA" certificate), in one of two forms:
+#   Blocked by network policy: domain <host>
+#     rule:   "<rule-name>" (domain, deny)      <- only for an explicit deny rule
+#     origin: <local policy | corporate policy | system policy | ...>
+#     detail: <explanation, e.g. "no matching allow rule — blocked by default deny policy">
+# or, when the sandbox asks for approvals (seen live 2026-11-25):
+#   Approval required for <host>:<port>.
+#   Review and respond with:
+#     sbx policy approval ls
+# The host named in the body is never used: the user is told about the host we asked for.
+_SBX_BLOCKED = re.compile(r"^\s*Blocked by network policy:\s*domain\b", re.IGNORECASE | re.MULTILINE)
+_SBX_FIELD = re.compile(r"^\s*(rule|origin|detail):[ \t]*(.*?)\s*$", re.IGNORECASE | re.MULTILINE)
+_SBX_APPROVAL = re.compile(r"^\s*Approval required for\s+\S+", re.IGNORECASE | re.MULTILINE)
+APPROVAL_COMMAND = "sbx policy approval ls"  # shown only when the proxy's answer names exactly this command
+_ORG_ORIGIN = re.compile(r"\b(corporate|system|organi[sz]ation)\b", re.IGNORECASE)
+
+
+def policy_block(text: str, host: str, *, message: str = "") -> FirewallBlocked | None:
+    """The FirewallBlocked an sbx proxy's refusal body `text` describes, for a request to `host`, else None.
+    origin, detail and rule are kept as the proxy wrote them (cut to 200 characters; escaped where shown).
+    `message` is the error's text for the screen and the audit (a plain description of the block if empty)."""
+    if _SBX_APPROVAL.search(text):
+        approval = APPROVAL_COMMAND if re.search(rf"^\s*{re.escape(APPROVAL_COMMAND)}\s*$", text, re.MULTILINE) else ""
+        return FirewallBlocked(message or f"the sandbox firewall wants approval before it lets {host} through "
+                               "(network policy, not shh)", host, SBX_APPROVAL, approval=approval)
+    if not _SBX_BLOCKED.search(text):
+        return None
+    fields = {k.lower(): v[:200] for k, v in _SBX_FIELD.findall(text)}
+    origin, detail, rule = fields.get("origin", ""), fields.get("detail", ""), fields.get("rule", "")
+    how = ORG if _ORG_ORIGIN.search(origin) else SBX
+    said = "; ".join(f"{k}: {v}" for k, v in (("origin", origin), ("detail", detail), ("rule", rule)) if v)
+    who = "your organisation's network policy" if how == ORG else "the sandbox firewall"
+    return FirewallBlocked(message or f"{who} blocked {host} (network policy, not shh{'; ' + said if said else ''})",
+                           host, how, origin=origin, detail=detail, rule=rule)
 
 
 def _connect_refused(host: str, proxy: str, e: Exception) -> WebError:
-    return WebError(f"the proxy or firewall refused {host}: a network policy, not shh (proxy {_proxy_host(proxy)} "
-                    f"answered {str(e)[:120]})", kind=NETWORK_POLICY)
+    text = f"the proxy or firewall refused {host}: a network policy, not shh (proxy {_proxy_host(proxy)} " \
+           f"answered {str(e)[:120]})"
+    if re.match(r"\s*403\b", str(e)):  # a CONNECT refused outright: httpcore never reads the body
+        return FirewallBlocked(text, host, PROXY)
+    return WebError(text, kind=NETWORK_POLICY)
+
+
+def _causes(e: BaseException) -> Iterable[BaseException]:
+    seen: set[int] = set()
+    cur: BaseException | None = e
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        yield cur
+        cur = cur.__cause__ or cur.__context__
+
+
+_CUT_WORDS = (("connection refused", "refused"), ("connection reset", "reset"), ("reset by peer", "reset"))
+
+
+def connection_cut(host: str, e: BaseException, via: str = "") -> FirewallBlocked | None:
+    """A connection to `host` that was refused or reset before any answer (what a firewall that is not a proxy
+    does, and also a site that is down): a FirewallBlocked of the GENERIC kind, worded as maybe a firewall.
+    Through a proxy (`via` set) only a reset counts: a refused connection there is the proxy itself not
+    answering, which says nothing about the host."""
+    how = ""
+    for cur in _causes(e):
+        if isinstance(cur, ConnectionRefusedError):
+            how = "refused"
+        elif isinstance(cur, ConnectionResetError):
+            how = "reset"
+        else:
+            low = str(cur).lower()
+            how = next((w for phrase, w in _CUT_WORDS if phrase in low), "")
+        if how:
+            break
+    if not how or (via and how == "refused"):
+        return None
+    return FirewallBlocked(f"couldn't reach {host}{via} (connection {how}); if a firewall blocks it, allow it and "
+                           "retry", host, GENERIC)
 
 
 def _request_proxy(url: httpx.URL) -> str | None:
@@ -689,22 +783,52 @@ def proxy_refused(url: httpx.URL | str, e: Exception) -> WebError:
     return _connect_refused(u.host, _request_proxy(u) or "the proxy", e)
 
 
+def request_cut(url: httpx.URL | str, e: BaseException) -> FirewallBlocked | None:
+    """connection_cut for another local request (search) made with the environment's proxy."""
+    try:
+        u = httpx.URL(url)
+        host = u.raw_host.decode("ascii").lower().rstrip(".")
+    except (httpx.InvalidURL, ValueError, TypeError, UnicodeDecodeError):
+        return None
+    proxy = _request_proxy(u)
+    return connection_cut(host, e, f" via proxy {_proxy_host(proxy)}" if proxy else "")
+
+
+# Headers a forwarding proxy adds to an answer it gave or passed on: Via (RFC 9110), Squid's X-Squid-Error, and
+# Proxy-Agent. Their presence on a plain-http 403 means a proxy handled it, so its body may be the proxy's own
+_PROXY_MARKERS = ("via", "x-squid-error", "proxy-agent")
+
+
 def _refused(r: httpx.Response, proxy: str | None, deadline: float, clock: Callable[[], float]) -> WebError:
+    """The error for a non-2xx answer. Through a proxy, a 407, or a 403 that came with a proxy's or firewall's own
+    certificate, is the proxy's refusal. A 403 to plain http through a proxy is taken for a policy block
+    (policy_block's body pattern) only when the answer also carries a proxy's own marker (_PROXY_MARKERS, e.g.
+    Via); otherwise it is the site's own 403, since over plain http a site can write any body it likes. The sbx
+    proxy adds no such marker (checked 2026-11-26: its refusal carries only Content-Type, Date and
+    Content-Length, and answers it passes on carry no Via), so an sbx refusal of plain http is reported as an
+    HTTP 403 that the firewall may have given. The body pattern only counts on an answer the proxy itself gave,
+    so a site cannot pass its own 403 off as a firewall's."""
     host = r.url.host
     status = r.status_code
     if proxy is None:
         return WebError(f"HTTP {status} from {host}", kind=f"http status {status}")
     via = _proxy_host(proxy)
     issuer = _issuer(r) if r.url.scheme == "https" else ""
-    if status == 407 or (status == 403 and issuer and _INTERCEPT_ISSUER.search(issuer)):
-        line = _first_line(r, deadline, clock)
+    intercepted = bool(issuer and _INTERCEPT_ISSUER.search(issuer))
+    marked = r.url.scheme == "http" and any(h in r.headers for h in _PROXY_MARKERS)
+    if status == 407 or (status == 403 and (intercepted or r.url.scheme == "http")):
+        body = _short_body(r, deadline, clock)
+        line = _first_line(body)
         said = f'; it said: "{line}"' if line else ""
-        return WebError(f"the proxy or firewall refused {host}: a network policy, not shh (proxy {via}, HTTP "
-                        f"{status}{said})", kind=NETWORK_POLICY)
-    if status == 403 and r.url.scheme == "http":
-        # a forward proxy answers plain http itself, so its refusal cannot be told from the site's
-        line = _first_line(r, deadline, clock)
-        said = f'; it said: "{line}"' if line else ""
+        text = f"the proxy or firewall refused {host}: a network policy, not shh (proxy {via}, HTTP {status}{said})"
+        if status == 407:
+            return WebError(text, kind=NETWORK_POLICY)
+        block = policy_block(body, _host_of(r.url) or host, message=text) if intercepted or marked else None
+        if block is not None:
+            return block
+        if intercepted:  # a proxy's own certificate on a 403: a policy refusal, whoever's
+            return FirewallBlocked(text, _host_of(r.url) or host, PROXY)
+        # plain http with no proxy marker: the proxy's refusal cannot be told from the site's own 403
         return WebError(f"HTTP 403 from {host} via proxy {via}: the proxy or firewall may have refused it (a "
                         f"network policy, not shh){said}", kind="http status 403")
     return WebError(f"HTTP {status} from {host} via proxy {via}", kind=f"http status {status}")

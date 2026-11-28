@@ -22,8 +22,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import json
+import logging
 import os
 import re
+import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -38,9 +40,12 @@ from . import sampling
 from .base import (
     ATTEST,
     AUTH,
+    MAX_ATTEMPTS,
     QUOTA,
     RATE_LIMIT,
     REATTEST,
+    RETRY_AFTER_CAP,
+    RETRY_DELAYS,
     SEND,
     VERIFY,
     WAIT,
@@ -53,9 +58,11 @@ from .base import (
     ProviderRefusal,
     ResponseVerification,
     StreamEvent,
+    TransportError,
     VerificationError,
     attest_step_label,
     classify_refusal,
+    jittered,
     retry_after_seconds,
 )
 
@@ -98,9 +105,18 @@ CHAT_PATH = "/v1/chat/completions"
 # stop sending it; an enclave that rejects the field with HTTP 400 gets one retry without it, and the
 # backend leaves it out for the rest of the session.
 PARALLEL_TOOL_CALLS = True
-# A chat request the enclave answers with 429 (rate limited) is sent again after these waits, so it is tried
-# three times in all; only then does the turn stop with the rate-limit message. 402 and 401 are never retried.
-RATE_LIMIT_DELAYS = (1.0, 3.0)
+# A chat request that fails for a reason worth another try is sent again after the waits in RETRY_DELAYS (base.py,
+# each one jittered), so it is sent at most len(RETRY_DELAYS) + 1 times: a 429, a front end answering 502/503/504
+# without EHBP sealing, an EHBP-authenticated 5xx, a timeout or a broken connection before the reply's headers,
+# and a reply that broke off before anything of it was handed out. A Retry-After header asking for longer
+# lengthens the wait (capped at RETRY_AFTER_CAP, 60 s; retry_delay). 402 and 401 are never retried; neither is
+# any verification failure. A sub-agent reply that broke off half way is sent again by the agent, out of the
+# same budget (Backend.share_attempts): MAX_ATTEMPTS sends per reply, continuations included.
+# what a front end's busy answer means, in the words the user sees ("answered HTTP 503 (busy); retrying")
+BUSY_WORDS = {502: "bad gateway", 503: "busy", 504: "gateway timeout"}
+# The pinned client's timeouts for chat requests. A read timeout is the longest gap between two pieces of the
+# reply (or before its headers, which come after prefill); a gap that long is a hung request, sent again.
+CHAT_TIMEOUT = httpx.Timeout(120.0, connect=15.0)
 MODELS_PATH = "/v1/models"  # vLLM's model list, with max_model_len; read over the pinned TLS only
 # Only these let attest() move on to the next host; any other answer from a host is final. A timeout of any
 # kind counts as unreachable: behind an HTTP proxy a host that never answers shows up as a read timeout (the
@@ -242,6 +258,115 @@ class _Session:
     pin: tlspin.PinnedBackend
     attested_at: float
     context_length: int | None = None  # max_model_len read from the enclave's /v1/models, once known
+    # requests under way on this session (TinfoilBackend._acquire/_release). A session replaced by a newer
+    # attestation (its time was up) is `retired`: no new request goes out on it, and its client is closed
+    # when the last of these ends, so a re-attestation never cuts off a sibling sub-agent's reply.
+    inflight: int = 0
+    retired: bool = False
+    # pooled connections replaced without a retry (_send_fresh), never more than the connections this session's
+    # client has opened: at most one quiet resend per pooled connection. Guarded by TinfoilBackend._count_lock
+    quiet_resends: int = 0
+
+
+def _close_client(s: _Session) -> None:
+    try:
+        s.client.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _jitter(delay: float) -> float:
+    """base.jittered, looked up here so tests can replace it."""
+    return jittered(delay)
+
+
+def retry_delay(retry_after: float | None, attempt: int) -> float:
+    """The wait before send number attempt + 2: our own jittered backoff, or the server's Retry-After when it
+    asks for longer, never more than RETRY_AFTER_CAP. A Retry-After of 0 or a date already past never takes
+    the backoff away."""
+    return min(max(retry_after or 0.0, _jitter(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])),
+               RETRY_AFTER_CAP)
+
+
+log = logging.getLogger(__name__)
+
+# Why the next request attests the enclave again (TinfoilBackend._chat_stream), said once in a dim note:
+# "re-attesting glm-5-3 after the connection dropped mid-reply"
+AFTER_FAILURE = "after a failure"
+AFTER_DROP = "after the connection dropped mid-reply"
+AFTER_RECONNECT = "after the connection to it could not be reopened"
+AFTER_TTL = "because its attestation is 30 minutes old"
+# A pooled keep-alive connection that a proxy, NAT or the server closed while it sat idle fails as soon as it is
+# used: the write fails (WriteError), or the read finds EOF ("Server disconnected without sending a response",
+# RemoteProtocolError) or a reset (ReadError) at once. Only a failure that cannot have followed delivery of the
+# request is resent quietly (_stale_failure): a WriteError, where the request was not written out in full (it
+# is HPKE-sealed with a declared length, so a part of it is never processed), or a read failure within
+# STALE_WINDOW seconds of the send. A read failure later than that may be the connection breaking off while
+# the enclave works through a long prompt it already has, so it goes through the counted, announced retry.
+STALE_READ_ERRORS = (httpx.RemoteProtocolError, httpx.ReadError)
+STALE_WINDOW = 1.0
+# TLS alerts and errors that mean a record failed its integrity check: something altered the bytes in transit.
+# Never a stale connection; a VerificationError, a hard stop like a failed pin
+TLS_INTEGRITY_REASONS = frozenset({
+    "DECRYPTION_FAILED_OR_BAD_RECORD_MAC", "DECRYPTION_FAILED", "BAD_RECORD_MAC", "SSLV3_ALERT_BAD_RECORD_MAC",
+    "TLSV1_ALERT_DECRYPTION_FAILED", "TLSV1_ALERT_DECRYPT_ERROR"})
+
+
+def _monotonic() -> float:
+    """time.monotonic(), looked up here so tests can move it."""
+    return time.monotonic()
+
+
+def _ssl_cause(e: BaseException) -> ssl.SSLError | None:
+    """The first ssl.SSLError in the exception's cause chain (httpcore wraps it in ReadError/WriteError)."""
+    seen: set[int] = set()
+    cur: BaseException | None = e
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return cur
+        cur = cur.__cause__ or cur.__context__
+    return None
+
+
+def tls_integrity_failure(e: BaseException) -> bool:
+    """True if a TLS record failed its integrity check somewhere in the cause chain (a bad record MAC)."""
+    err = _ssl_cause(e)
+    if err is None:
+        return False
+    reason = (getattr(err, "reason", None) or "").upper()
+    text = str(err).lower()
+    return reason in TLS_INTEGRITY_REASONS or "bad record mac" in text or "decryption failed" in text
+
+
+def _stale_failure(e: httpx.HTTPError, opened_before: int | None, opened_now: int | None, sent_at: float) -> bool:
+    """Whether a request that failed before any byte of a reply can only have failed on a pooled connection that
+    was already dead, so the enclave cannot have it: no connection was opened for it (a failure on a new one,
+    including in a proxy's CONNECT, is the network, not an idle timeout), no TLS error other than the peer's
+    close is behind it, and it is a WriteError or a read failure within STALE_WINDOW seconds of the send."""
+    if opened_before is None or opened_now != opened_before:
+        return False
+    err = _ssl_cause(e)
+    if err is not None and not isinstance(err, (ssl.SSLEOFError, ssl.SSLZeroReturnError)):
+        return False
+    if isinstance(e, httpx.WriteError):
+        return True
+    return isinstance(e, STALE_READ_ERRORS) and _monotonic() - sent_at <= STALE_WINDOW
+
+
+class _StaleConnection(TransportError):
+    """A reused keep-alive connection was found dead before the request can have reached the enclave
+    (_stale_failure): _send_fresh sends the request again at once on a new connection to the same attested host
+    (TLS pin checked in its handshake), with no re-attestation, no note and no retry counted. Never seen outside
+    the backend."""
+
+
+def retry_reason(e: BackendError) -> str:
+    """Why a request is being sent again, in plain words: "rate limited", "the enclave's front end answered HTTP
+    503 (busy)", "the connection to the enclave dropped mid-reply", "couldn't reach <host>: ..."."""
+    if isinstance(e, ProviderRefusal):
+        return "rate limited"
+    return str(e).split("; gave up after", 1)[0]
 
 
 def _gpus(n: int, *, nvidia: bool = True) -> str:
@@ -454,12 +579,20 @@ class TinfoilBackend(Backend):
         self._services = services or self._default_services
         self._clone_of: TinfoilBackend | None = None
         self._client_factory = client_factory or (
-            lambda host, fp: tlspin.pinned_client(host, fp, timeout=httpx.Timeout(300.0, connect=15.0)))
+            lambda host, fp: tlspin.pinned_client(host, fp, timeout=CHAT_TIMEOUT))
         self._session: _Session | None = None
         # sub-agents send requests from several threads: setting up or dropping the session happens
         # under this lock, and each request works on its own snapshot of the session
         self._session_lock = threading.RLock()
+        # guards _Session.inflight/retired only; never held while attesting, so a reply that ends during a
+        # re-attestation releases its session at once
+        self._count_lock = threading.Lock()
         self._model: str | None = None
+        # why the session was taken out of use, said when the next request attests again (AFTER_*); None after
+        # a verification failure or a dropped session, which say AFTER_FAILURE
+        self._reattest_reason: str | None = None
+        # stale keep-alive connections replaced without re-attesting (_send_fresh), for tests and --verbose
+        self.reconnects = 0
         self._last: ResponseVerification | None = None
         self.last_report: AttestationReport | None = None
         self.unreachable: dict[str, str] = {}
@@ -521,7 +654,8 @@ class TinfoilBackend(Backend):
         return report
 
     def _attest(self, model: str, phase: str) -> AttestationReport:
-        self.drop_session()
+        # the old session takes no new request from here on; replies still arriving on it run to their end
+        self._retire_session()
         if model not in MODELS:
             raise VerificationError(f"model {model!r} is not on the Tinfoil allowlist ({', '.join(MODELS)})")
         spec = MODELS[model]
@@ -820,13 +954,37 @@ class TinfoilBackend(Backend):
         return self.attested_context_length(model) or CONTEXT_HINTS.get(model)
 
     def drop_session(self) -> None:
+        """Forget the session at once and close its client, which also ends requests other threads have in
+        flight on it: after a verification failure nothing more may arrive over it."""
         with self._session_lock:
-            if self._session is not None:
-                try:
-                    self._session.client.close()  # also ends requests other threads have in flight on it
-                except Exception:  # noqa: BLE001
-                    pass
-            self._session = None
+            s, self._session = self._session, None
+            self._reattest_reason = None  # the next attestation says AFTER_FAILURE
+        if s is not None:
+            with self._count_lock:
+                s.retired = True
+            _close_client(s)
+
+    def _retire_session(self) -> None:
+        """Take the session out of use for new requests (a new attestation replaces it) without cutting off the
+        replies still arriving on it: its client is closed when the last of them ends (_release), or now if
+        none is under way."""
+        with self._session_lock:
+            s, self._session = self._session, None
+        if s is None:
+            return
+        with self._count_lock:
+            s.retired = True
+            idle = s.inflight == 0
+        if idle:
+            _close_client(s)
+
+    def _release(self, s: _Session) -> None:
+        """One request on `s` has ended; the last one on a retired session closes its client."""
+        with self._count_lock:
+            s.inflight -= 1
+            close = s.retired and s.inflight <= 0
+        if close:
+            _close_client(s)
 
     @property
     def session_active(self) -> bool:
@@ -865,29 +1023,52 @@ class TinfoilBackend(Backend):
     def chat_stream(self, messages: list[dict], *, max_tokens: int | None = None, temperature: float | None = None,
                     tools: list[dict] | None = None, top_p: float | None = None,
                     effort: str | None = None) -> Iterator[StreamEvent]:
+        # first, before anything here can raise (a parameter check, an abort, attestation): a request that
+        # fails before it is sent must not leave the previous reply's usage behind to be counted again
+        self.last_usage = None
         s = self._session
         sampling.check_sampling(temperature=temperature, top_p=top_p, max_tokens=max_tokens, effort=effort,
                                 max_tokens_limit=(s.context_length or CONTEXT_HINTS.get(s.model)) if s is not None
                                 else None)
         args = dict(max_tokens=max_tokens, temperature=temperature, tools=tools, top_p=top_p, effort=effort)
+        # failed sends so far, these and (share_attempts) the ones of the same reply before it broke off half
+        # way: one budget of MAX_ATTEMPTS sends in all, so the figures said below are totals
+        attempt = min(self._take_prior_failures(), MAX_ATTEMPTS - 1)
+        self.failed_sends = attempt
         try:
-            for attempt in range(len(RATE_LIMIT_DELAYS) + 1):
+            while True:
+                yielded = False
                 try:
                     try:
-                        yield from self._chat_stream(messages, **args)
+                        for event in self._chat_stream(messages, **args):
+                            yielded = True
+                            yield event
                     except _FieldRejected:  # nothing was yielded: the 400 came before the reply
                         self._parallel_rejected = True
-                        yield from self._chat_stream(messages, **args)
+                        for event in self._chat_stream(messages, **args):
+                            yielded = True
+                            yield event
+                    self.failed_sends = attempt
                     return
-                except ProviderRefusal as e:  # raised before anything was yielded, so it can be sent again
+                except (ProviderRefusal, TransportError) as e:
                     e.attempts = attempt + 1
                     if self._was_aborted():  # stopped while this request was out: it is not sent again
                         raise BackendError("the request was cancelled") from None
-                    if e.kind != RATE_LIMIT or attempt == len(RATE_LIMIT_DELAYS):
+                    if isinstance(e, ProviderRefusal) and e.kind != RATE_LIMIT:
+                        raise  # out of credit or key rejected: asking again changes nothing
+                    if yielded:
+                        raise  # part of the reply was handed out already: the caller decides (Agent._stream_reply)
+                    if attempt + 1 >= MAX_ATTEMPTS:
+                        if isinstance(e, TransportError) and e.attempts > 1:
+                            e.args = (f"{e}; gave up after {e.attempts} attempts",)
                         raise
-                    # the server's Retry-After when it sent one (capped at 30 s), else our own backoff
-                    delay = e.retry_after if e.retry_after is not None else RATE_LIMIT_DELAYS[attempt]
-                    self._status(WAIT, f"rate limited; trying again in {delay:g}s")
+                    delay = retry_delay(e.retry_after, attempt)
+                    attempt += 1
+                    self.failed_sends = attempt
+                    why = f"{retry_reason(e)}; retrying in {delay:.0f}s (attempt {attempt + 1} of {MAX_ATTEMPTS})"
+                    self._notify_retry(e, delay, attempt)
+                    self._status(WAIT, why)
+                    self._note(why)
                     # abort_requests() (a sibling's 402, Ctrl-C) wakes this wait and leaves the thread marked
                     if netretry.wait(delay, self._stop_event()) or self._was_aborted():
                         raise BackendError("the request was cancelled") from None
@@ -899,20 +1080,93 @@ class TinfoilBackend(Backend):
 
     def _chat_stream(self, messages, *, max_tokens, temperature, tools, top_p, effort) -> Iterator[StreamEvent]:
         self._last = None
+        self.last_finish_reason = None
         if self._was_aborted():  # checked before every send and resend, attestation included
             raise BackendError("the request was cancelled")
         with self._session_lock:
             if self._session is None:
                 if self._model is None:
                     raise VerificationError("attest() must succeed before chat_stream()")
-                self.attest(self._model, phase=REATTEST)  # dropped after a failure: fresh nonce first
+                # dropped after a failure, or retired after a dropped connection: fresh nonce first
+                reason, self._reattest_reason = self._reattest_reason or AFTER_FAILURE, None
+                self._note(f"re-attesting {self._model} {reason}")
+                self.attest(self._model, phase=REATTEST)
             elif self.reattest_every_request:
                 self.attest(self._session.model)
             elif self._clock() - self._session.attested_at >= tfa.SESSION_TTL_SECONDS:
-                self.attest(self._session.model, phase=REATTEST)  # the session is too old: fresh nonce first
+                # the session is too old: a fresh nonce first. The old one is retired, not closed, so replies
+                # siblings still receive on it run to their end; nothing new is sent on it
+                self._note(f"re-attesting {self._session.model} {AFTER_TTL}")
+                self.attest(self._session.model, phase=REATTEST)
             s = self._session
             if s is None:  # attest() sets it or raises; never seen, but never sent on either
                 raise BackendError("the attested session was dropped before this request could be sent")
+            with self._count_lock:
+                s.inflight += 1
+        try:
+            yield from self._send_fresh(s, messages, max_tokens=max_tokens, temperature=temperature, tools=tools,
+                                        top_p=top_p, effort=effort)
+        finally:
+            self._release(s)
+
+    def _send_fresh(self, s: _Session, messages, **args) -> Iterator[StreamEvent]:
+        """_send, sent again at once when it went out on a pooled keep-alive connection that turned out to be
+        closed (a proxy's or NAT's idle timeout) in a way that means the enclave cannot have the request
+        (_stale_failure: a WriteError, or a read failure within STALE_WINDOW seconds of the send, with no
+        connection opened for it): the next try opens a new connection to the same attested host, which must
+        pass the same TLS pin in its own handshake (a mismatch is a VerificationError, a hard stop as ever),
+        and the request is sealed again to the same attested HPKE key. No re-attestation, no note, and no retry
+        counted against MAX_ATTEMPTS. At most one such resend per connection the session has opened
+        (_Session.quiet_resends), and at most tlspin.MAX_CONNECTIONS per request, so it cannot loop; past that
+        the session is taken out of use and the ordinary retry attests again. If another thread retired the
+        session meanwhile, nothing more is sent on it: the ordinary retry picks up the new one.
+
+        The session is taken out of use (the next request attests again, saying why) when the connection
+        broke off after the reply had started (ConnectionDropped), or when the new connection itself failed
+        on the network. A busy front end (an HTTP status) keeps it, as before."""
+        reopened = False
+        for tries in range(tlspin.MAX_CONNECTIONS + 1):
+            try:
+                yield from self._send(s, messages, **args)
+                return
+            except _StaleConnection as e:
+                with self._count_lock:
+                    retired = s.retired
+                    # one quiet resend per connection this session ever opened: the pool drops each dead one
+                    # it finds, so a second for the same connection would mean something else is wrong
+                    allowed = (not retired and tries < tlspin.MAX_CONNECTIONS
+                               and s.quiet_resends < getattr(s.pin, "connections_opened", 0))
+                    if allowed:
+                        s.quiet_resends += 1
+                if retired:
+                    # another thread replaced or dropped the session meanwhile: nothing more goes out on it, and
+                    # the ordinary retry picks up (or attests) the new one
+                    raise TransportError(str(e), detail=e.detail) from None
+                if not allowed:
+                    self._retire_current(s, AFTER_RECONNECT)
+                    raise TransportError(str(e), detail=e.detail) from None
+                log.debug("%s: a pooled connection was closed while idle (%s); sending on a new one",
+                          s.verified.host, e.detail)
+                self.reconnects += 1
+                reopened = True
+            except ConnectionDropped:
+                if not self._was_aborted():  # cut off by us (Ctrl-C, a sibling's 402): nothing against the session
+                    self._retire_current(s, AFTER_DROP)
+                raise
+            except TransportError as e:
+                if reopened and e.status is None:
+                    self._retire_current(s, AFTER_RECONNECT)
+                raise
+
+    def _retire_current(self, s: _Session, reason: str) -> None:
+        """Take `s` out of use if it is still the session, so the next request attests again and says `reason`.
+        Replies other threads are receiving on it run to their end (_retire_session)."""
+        with self._session_lock:
+            if self._session is s:
+                self._reattest_reason = reason
+                self._retire_session()
+
+    def _send(self, s: _Session, messages, *, max_tokens, temperature, tools, top_p, effort) -> Iterator[StreamEvent]:
         body: dict = {"model": s.model, "messages": messages, "stream": self._stream}
         if self._cache_salt:
             body["cache_salt"] = self._cache_salt
@@ -938,11 +1192,14 @@ class TinfoilBackend(Backend):
                    "Accept": "text/event-stream" if self._stream else "application/json",
                    "Accept-Encoding": "identity"}
         url = f"https://{s.verified.host}{CHAT_PATH}"
+        # connections opened so far: unchanged when the request fails means it went out on a pooled connection
+        opened = getattr(s.pin, "connections_opened", None)
         state = _SseState(s.model, self._key)
         frames = 0
         answered = False
         self.last_usage = None
         self._status(SEND, s.verified.host)
+        sent_at = _monotonic()
         try:
             with s.client.stream("POST", url, content=ctx.body, headers=headers) as r, self._in_flight(r):
                 answered = True
@@ -979,6 +1236,14 @@ class TinfoilBackend(Backend):
                                           retry_after=retry_after_seconds(r.headers.get("retry-after")),
                                           detail=f"{s.verified.host} answered HTTP {r.status_code} without EHBP "
                                                  "sealing (the reply was not read)")
+                if r.status_code in BUSY_WORDS and not nonces:
+                    # a gateway in front of the enclave is busy or restarting: it never reached the enclave, so
+                    # there is no EHBP framing to check and nothing is read or used. Sent again (chat_stream)
+                    raise TransportError(
+                        f"the enclave's front end answered HTTP {r.status_code} ({BUSY_WORDS[r.status_code]})",
+                        status=r.status_code, retry_after=retry_after_seconds(r.headers.get("retry-after")),
+                        detail=f"{s.verified.host} answered HTTP {r.status_code} without EHBP sealing (the reply "
+                               "was not read)")
                 if len(nonces) > 1:
                     raise VerificationError("response carries more than one Ehbp-Response-Nonce header")
                 try:
@@ -997,6 +1262,10 @@ class TinfoilBackend(Backend):
                         raise ProviderRefusal(kind, r.status_code, _excerpt(text, self._key, 500),
                                               ehbp_authenticated=True, detail=detail,
                                               retry_after=retry_after_seconds(r.headers.get("retry-after")))
+                    if r.status_code >= 500:  # the enclave itself failed this request (authenticated): try again
+                        raise TransportError(f"the enclave answered HTTP {r.status_code}", status=r.status_code,
+                                             retry_after=retry_after_seconds(r.headers.get("retry-after")),
+                                             detail=detail)
                     raise BackendError(detail)
                 if r.headers.get("content-type", "").split(";")[0].strip() == "application/json":
                     # the enclave answered without streaming; the whole body is still EHBP-authenticated
@@ -1029,21 +1298,39 @@ class TinfoilBackend(Backend):
         except tlspin.TlsPinError as e:
             raise VerificationError(f"TLS pin to the attested key failed: {e}") from None
         except httpx.HTTPError as e:
-            if answered:  # the reply started and was then cut off or garbled: not something to shrug off
+            if tls_integrity_failure(e):
+                # a TLS record failed its integrity check on the pinned connection: something altered the bytes
+                # in transit. A hard stop, whether or not the reply had started; never resent
+                raise VerificationError(f"the TLS connection to {s.verified.host} failed an integrity check "
+                                        f"({_ssl_cause(e)}): something may be tampering with it") from None
+            if answered:  # the reply started and was then cut off: what arrived is discarded, never used
                 raise ConnectionDropped(f"the response from {s.verified.host} broke off ({type(e).__name__})") from None
-            raise BackendError(neterr.unreachable(s.verified.host, e)) from None
+            if netretry.certificate_failure(e):
+                # something may be intercepting the connection: a hard stop, never retried, as in attestation
+                raise VerificationError(neterr.unreachable(s.verified.host, e)) from None
+            if _stale_failure(e, opened, getattr(s.pin, "connections_opened", None), sent_at):
+                # a pooled connection that was closed while idle, found dead before the request can have
+                # reached the enclave (_send_fresh opens a new one)
+                raise _StaleConnection(neterr.unreachable(s.verified.host, e), detail=type(e).__name__) from None
+            # no reply yet (no connection, or no headers in time): nothing came back, so it can be sent again
+            raise TransportError(neterr.unreachable(s.verified.host, e), detail=type(e).__name__) from None
         except RuntimeError:
             if not s.client.is_closed:
                 raise
-            # another thread dropped the session (closing its client) while this request was under way
+            # another thread dropped the session (closing its client) while this request was under way. Closing
+            # the socket under a read usually surfaces as httpx.ReadError or RemoteProtocolError above; httpx's
+            # own "client has been closed" and StreamClosed are RuntimeErrors and are mapped the same way: the
+            # network side of the request failed, nothing of the reply is used, and a resend attests again
             if answered:
-                raise VerificationError("the attested session was dropped while this reply was arriving") from None
-            raise BackendError("the attested session was dropped before this request could be sent") from None
+                raise ConnectionDropped(f"the response from {s.verified.host} broke off (session closed)") from None
+            raise TransportError("the attested session was dropped before this request could be sent",
+                                 detail="client closed") from None
         if not state.done:
             raise VerificationError("response stream ended without data: [DONE] (truncated)")
         if state.finish_reason is None:
             raise VerificationError("response stream has no finish_reason (truncated)")
         self.last_usage = state.usage
+        self.last_finish_reason = state.finish_reason
         calls = state.tool_calls()
         detail = (f"{frames} EHBP frame(s) opened with keys derived from this request's HPKE context; "
                   f"stream complete ([DONE], finish_reason {state.finish_reason})")

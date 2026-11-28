@@ -411,7 +411,9 @@ def test_an_older_listed_release_is_judged_from_the_cache_without_asking(_clock)
     assert seen == ["api.github.com"]
 
 
-# --- plain lines: "latest" and the release list are separate replies, of possibly different ages ----------
+# --- plain lines: "latest" and the release list were separate replies, of possibly different ages ----------
+# Since 2026-11-28 a plain line's latest release comes from its release list, like a suffixed line's, so the two
+# can no longer disagree; /releases/latest is asked only when GitHub cannot answer the list (tests below).
 
 class PlainLine:
     """A fake api.github.com for a repository whose enclave runs a plain (unsuffixed) release: /releases/latest
@@ -447,7 +449,8 @@ def test_a_cached_latest_from_before_a_new_release_is_read_again_not_failed(_clo
     svc.withdrawn = lambda w: pytest.fail("judged withdrawn on a cached reply")
     v = tfa.verify_document(doc, nonce, "h.example", REAL_SPEC, svc)
     assert detail in latest_check(v).detail
-    assert gh.paths.count(f"/repos/{REPO}/releases/latest") == 2  # the priming read and one fresh read
+    assert gh.paths.count(f"/repos/{REPO}/releases/latest") == 1  # the priming read only: attestation reads the list
+    assert len([p for p in gh.paths if not p.endswith("/latest")]) == 1
 
 
 def test_a_cached_list_from_before_a_new_release_is_read_again_not_failed(_clock):
@@ -460,8 +463,10 @@ def test_a_cached_list_from_before_a_new_release_is_read_again_not_failed(_clock
     _clock[0] += 60
     svc.withdrawn = lambda w: pytest.fail("judged withdrawn on a cached reply")
     v = tfa.verify_document(doc, nonce, "h.example", REAL_SPEC, svc)
-    assert "v0.0.4 is an older release, still listed" in latest_check(v).detail
-    assert len([p for p in gh.paths if not p.endswith("/latest")]) == 2
+    # the cached list (younger than the TTL) answers alone, as it does for a suffixed line: v0.0.5 is noticed once
+    # the reply is older than the TTL, and nothing is judged on two replies of different ages
+    assert "v0.0.4 is the latest release" in latest_check(v).detail
+    assert gh.paths == [f"/repos/{REPO}/releases"]
 
 
 def test_a_cached_list_without_the_enclaves_new_line_is_read_again_not_failed(_clock):
@@ -495,19 +500,24 @@ def test_a_fresh_list_without_the_enclaves_line_still_fails(_clock):
         tfa.verify_document(doc, nonce, "h.example", REAL_SPEC, _svc_over(doc, http))
 
 
-def test_two_fresh_answers_that_disagree_still_fail(_clock):
+def test_a_latest_flag_that_disagrees_with_the_list_is_not_asked_for_a_plain_line(_clock):
+    # until 2026-11-28 two fresh answers that disagreed failed ("disagrees about the latest release"); the list
+    # alone now names the line's latest, by version order, as it always did for a suffixed line
     ghcache.enable(disk=False)
     doc, nonce = deepseek("v0.0.4")
+    paths = []
 
     def handler(request):  # GitHub's "latest" names a release its own list does not have on top
+        paths.append(request.url.path)
         if request.url.path.endswith("/releases/latest"):
             return httpx.Response(200, json=entry("v0.0.5"))
         return httpx.Response(200, json=[entry("v0.0.4"), entry("v0.0.3")])
     http = httpx.Client(transport=httpx.MockTransport(handler))
     svc = _svc_over(doc, http)
     svc.latest_release = lambda repo, _http: provenance.latest_release(repo, http)
-    with pytest.raises(tfa.AttestationFailed, match="disagrees about the latest release"):
-        tfa.verify_document(doc, nonce, "h.example", REAL_SPEC, svc)
+    v = tfa.verify_document(doc, nonce, "h.example", REAL_SPEC, svc)
+    assert "v0.0.4 is the latest release" in latest_check(v).detail
+    assert paths == [f"/repos/{REPO}/releases"]
 
 
 # --- entries dated in the future, bodies that do not match their hash, the state directory ----------------

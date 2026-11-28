@@ -535,9 +535,30 @@ def test_in_stream_error_is_redacted(monkeypatch):
     run_and_expect(b, BackendError, "enclave reported an error")
 
 
-def test_connection_reset_mid_reply_is_a_verification_failure(monkeypatch):
-    b = make_backend(Enclave(ehbp.ServerForTests(), tool_reply(), break_after=40), monkeypatch)
-    run_and_expect(b, VerificationError, "dropped mid-reply")
+def no_waits(monkeypatch):
+    """Retry waits (base.RETRY_DELAYS) taken at once, recorded."""
+    from shh_code.attestation import netretry
+    got = []
+    monkeypatch.setattr(netretry, "sleep", got.append)
+    monkeypatch.setattr(tb, "_jitter", lambda delay: delay)
+    return got
+
+
+def test_connection_reset_mid_reply_is_a_retried_transport_error_not_a_verification_failure(monkeypatch):
+    """A reset after the reply started, before anything of it was handed out, is sent again, and after the last
+    try it is a ConnectionDropped (a TransportError), never a verification failure: nothing of the reply is
+    used. Each drop takes the session out of use, so every resend attests the enclave again first, saying why
+    once; the last drop leaves the next request to attest again."""
+    waits = no_waits(monkeypatch)
+    enclave = Enclave(ehbp.ServerForTests(), tool_reply(), break_after=40)
+    b = make_backend(enclave, monkeypatch)
+    notes = []
+    b.on_note = notes.append
+    run_and_expect(b, tb.TransportError, "dropped mid-reply")
+    assert len(enclave.requests) == len(tb.RETRY_DELAYS) + 1 and waits == list(tb.RETRY_DELAYS)
+    assert not b.session_active and b.reconnects == 0
+    reattests = [n for n in notes if n.startswith("re-attesting")]
+    assert reattests == ["re-attesting glm-5-3 after the connection dropped mid-reply"] * len(tb.RETRY_DELAYS)
 
 
 @pytest.mark.parametrize("answer, text", [
@@ -786,9 +807,11 @@ def test_aborted_request_is_a_cancellation_not_a_verification_failure(monkeypatc
     assert isinstance(got.get("error"), BackendError) and "cancelled" in str(got["error"])
     assert not isinstance(got["error"], VerificationError)
     assert b.session_active  # we cut it off ourselves: no reason to distrust the session
-    enclave.break_after = 40  # the same break without an abort is still a verification failure
-    with pytest.raises(VerificationError, match="dropped mid-reply"):
+    no_waits(monkeypatch)
+    enclave.break_after = 40  # the same break without an abort is the network: retried, then a transport error
+    with pytest.raises(tb.TransportError, match="dropped mid-reply") as e:
         list(b.chat_stream([{"role": "user", "content": "hi"}]))
+    assert not isinstance(e.value, VerificationError) and "cancelled" not in str(e.value)
 
 
 def test_a_stopped_sub_agent_never_turns_another_threads_real_failure_into_a_cancellation(monkeypatch):
@@ -834,8 +857,13 @@ def test_a_stopped_sub_agent_never_turns_another_threads_real_failure_into_a_can
         t.join(10)
         assert "cancelled" in str(got["error"])
     assert not hasattr(b, "_aborted") and not b._was_aborted()
-    enclave.break_after = 40  # a real break on the main thread, which nobody stopped
-    with pytest.raises(VerificationError, match="dropped mid-reply"):
+
+    def flip(sealed):  # a real verification failure on the main thread, which nobody stopped
+        bad = bytearray(sealed)
+        bad[-5] ^= 0x40
+        return bytes(bad)
+    enclave.tamper = flip
+    with pytest.raises(VerificationError, match="failed AEAD authentication"):
         list(b.chat_stream([{"role": "user", "content": "hi"}]))
     assert not b.session_active  # reported as what it is: the session is distrusted and dropped
 

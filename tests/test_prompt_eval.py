@@ -132,15 +132,18 @@ def test_old_arm_is_e45c85e_byte_for_byte(tmp_path):
             for x in pe.arm_tools("old").values()]
     assert mine == old["schemas"]
     # and the new arm really differs, within the agreed growth (~400 tokens, plus ~50 for the fuller sandbox facts
-    # the reviews asked for in the Bash description)
+    # the reviews asked for in the Bash description, plus ~100 for the sub-agent guidance asked for after the
+    # sub-agent failure diagnosis: split work, file:line findings, Grep first; max_tokens includes reasoning; plus
+    # ~60 for the line on messages the user typed while a turn ran, msgqueue.py; plus ~90 for the main agent's
+    # todo-list line, todoview.py, whose shorter TodoWrite description gives some of it back)
     for native in (True, False):
         new = pe.system_prompt("new", "/work/p", native=native)
         assert new != old["native" if native else "emulated"]
-        assert len(new) - len(old["native" if native else "emulated"]) <= 1850
-    # the native tool schemas grow too, bounded on their own (~250 tokens)
+        assert len(new) - len(old["native" if native else "emulated"]) <= 2950
+    # the native tool schemas grow too, bounded on their own (~300 tokens, plus ~25 for TodoWrite's "now")
     new_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("new")), ensure_ascii=False)
     old_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("old")), ensure_ascii=False)
-    assert 0 < len(new_schemas) - len(old_schemas) <= 1000
+    assert 0 < len(new_schemas) - len(old_schemas) <= 1400
 
 
 def test_budget_guard(tmp_path):

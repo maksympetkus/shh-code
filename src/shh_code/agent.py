@@ -12,19 +12,26 @@ the emulated <tool_call> text format described in the system prompt.
 
 How a turn ends (TurnResult.status):
 
-  done                 the model answered without a tool call
+  done                 the model answered without a tool call. An answer that hit max_tokens (finish_reason
+                       "length") was asked to go on first (MAX_CONTINUATIONS); one still cut after that ends
+                       with CUT_MARK and TurnResult.cut is set
+  cut                  the reply hit max_tokens with nothing usable: it spent the cap on reasoning, or was cut
+                       inside a tool call (which is not run); TurnResult.reason says which
   denied               a gated tool call was denied (by the user, or because there was no one to ask and no --yes,
                        or --allow-bash for Bash); TurnResult.tool names it. The denied call and every call after it
                        get a result saying so, and no further request is made: the user decides how to go on. A
                        denial inside a sub-agent ends that sub-agent, its siblings and the parent's turn the same
                        way. A non-interactive run ends with exit code PERMISSION_EXIT.
   cancelled            Ctrl-C (also at a permission prompt) or the batch was stopped
-  verification_failed  a reply (or a sub-agent's reply) failed verification
-  backend_error        the request failed
+  verification_failed  a reply (or a sub-agent's reply) failed verification: a hard stop for the turn and its
+                       sub-agents, the session is dropped
+  backend_error        the request failed. A TransportError (a busy front end, the network) only ends up here
+                       after the backend's retries; TurnResult.dropped when the connection broke mid-reply
   provider_refused     the provider turned the request down (out of credit, API key rejected, or still rate
                        limited after the backend's retries: backends.base.ProviderRefusal). It ends the turn,
                        sub-agents included, without telling the model; the user gets one message for the
-                       turn (refusal.py), after the session was saved. A -p run ends with EXIT_REFUSED.
+                       turn (refusal.py), after the session was saved. A -p run ends with EXIT_REFUSED. A
+                       sub-agent still rate limited fails on its own instead (subagent.py).
   max_iterations       --max-turns rounds of tool calls were used up
   malformed            the model kept sending tool calls that could not be parsed
 
@@ -47,24 +54,31 @@ from functools import partial
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
 
-from . import escwatch, jsondepth, scope as _scope
+from . import escwatch, historysearch, jsondepth, scope as _scope
 from .activity import fold_ascii
 from .attestation import configpolicy
 from .backends.base import (
     CONNECTION_DROPPED,
     IDLE,
+    MAX_ATTEMPTS,
+    RATE_LIMIT,
+    RETRY_DELAYS,
     THINK,
     TOOL,
+    WAIT,
     WRITE,
     AttestationReport,
     Backend,
     BackendError,
+    ConnectionDropped,
     ProviderRefusal,
     ResponseVerification,
+    TransportError,
     VerificationError,
+    jittered,
 )
 from .backends.sampling import SamplingError, check_effort, reasoning_params
-from .batchbox import BatchBox, start_line
+from .batchbox import STEP_NOT_RUN, BatchBox, start_line
 from .instructions import INSTRUCTION_WARNING, InstructionTree, is_instruction_file
 from .memory import TOOL_NAMES as MEMORY_TOOL_NAMES, WRITE_TOOLS as MEMORY_WRITE_TOOLS, CommittedInterrupt
 from .permissions import APPROVED_BY_USER, GATED_TOOLS, USER_DENIED, Permissions
@@ -84,13 +98,17 @@ from .preview import (
     write_preview,
 )
 from .prompt import CHAT_TOOL_NAMES, build_chat_system_prompt, build_system_prompt, first_turn_context
-from .safetools import SAFE_TOOLS, TodoList, make_todo_tool
+from .safetools import SAFE_TOOLS, TodoList, clean_todo_text, make_todo_tool
 from .sandbox import ProtectedChange, in_git_dir as _sandbox_in_git_dir
 from .timing import ReplyTiming, TurnTiming, fmt_secs, tool_suffix
+from .todoview import checklist, doing, status_variants, todo_calls
 from .toolcalls import FORMAT_REMINDER, ParseResult, StreamFilter, ToolCall, parse_tool_calls, summarize_call
 from .tools import (
     AGENT_TOOL as _BASE_AGENT_TOOL,
     AGENT_TOOL_NAME,
+    MAX_STEPS,
+    STEPS_TOOL,
+    STEPS_TOOL_NAME,
     TOOLS,
     Param,
     Tool,
@@ -116,7 +134,7 @@ from .tools import (
     safe_text,
 )
 from .ui import UI, Bold, Marked, emph, sanitize_line
-from .usage import ESTIMATED, MAIN, SEP, CostMark, UsageTracker
+from .usage import ESTIMATED, MAIN, SEP, CostMark, UsageTracker, approx_tokens
 from .web.webtools import (
     MEMORY_AFTER_WEB,
     WEB_RESULT_OPEN,
@@ -149,6 +167,7 @@ BASE_TOOLS: dict[str, Tool] = {**TOOLS, **SAFE_TOOLS}
 MAX_REPORT_CHARS = 32_000  # of a sub-agent's report in the parent's tool result; AgentResult reads the rest
 MAX_KEPT_REPORTS = 50
 AGENT_RESULT_NAME = "AgentResult"
+_AGENT_LABEL_RE = re.compile(r'AgentResult\(id="([a-z]+#\d+)"')  # a truncation note's label (subagent.cap_report)
 
 
 def make_agent_result_tool(reports: dict[str, str]) -> Tool:
@@ -183,7 +202,8 @@ AGENT_TOOL = replace(_BASE_AGENT_TOOL, params=[*_BASE_AGENT_TOOL.params,
     Param("effort", "string", "reasoning effort: low, medium, high or off (default: the model's)", False),
     Param("temperature", "number", "sampling temperature, 0 to 2 (default: the model's)", False),
     Param("top_p", "number", "nucleus sampling, above 0 and at most 1 (default: the model's)", False),
-    Param("max_tokens", "integer", "cap on each reply's tokens, reasoning included (default: yours)", False)])
+    Param("max_tokens", "integer", "cap on each reply's tokens; includes reasoning; leave unset unless you need a "
+                                   "cap (default: yours)", False)])
 
 PARENT_TOOLS: dict[str, Tool] = {**BASE_TOOLS, AGENT_TOOL_NAME: AGENT_TOOL,
                                  AGENT_RESULT_NAME: make_agent_result_tool({})}  # rebound per agent
@@ -195,14 +215,23 @@ CHAT_TOOLS: dict[str, Tool] = {n: SAFE_TOOLS[n] for n in CHAT_TOOL_NAMES}
 MAX_KEPT_TODO_LISTS = 10  # finished sub-agents whose todo lists /todos still shows
 NO_NESTING = "sub-agents cannot start sub-agents; do the work yourself with the tools you have"
 # turn endings that stop the reply being spoken and drop what is queued
-SILENCING = frozenset({"cancelled", "verification_failed", "backend_error", "provider_refused"})
+SILENCING = frozenset({"cancelled", "verification_failed", "backend_error", "provider_refused", "cut"})
+# A reply that stops because it hit max_tokens (finish_reason "length"): a final answer is asked to go on up to
+# MAX_CONTINUATIONS times, each with CONTINUE_PROMPT, and if it is still cut after that it ends with CUT_MARK
+MAX_CONTINUATIONS = 2
+CONTINUE_PROMPT = ("[shh-code: your reply hit the max_tokens limit and was cut off. Continue exactly where you "
+                   "stopped, mid-sentence if need be. Do not repeat anything you already wrote and do not "
+                   "start over.]")
+CUT_MARK = "[cut: the reply hit max_tokens]"
+CUT_IN_CALL = "the reply hit max_tokens in the middle of a tool call, so the call was not run"
+CUT_IN_REASONING = "reasoning used up max_tokens before any answer was written"
 
 # What the user is told when a reply fails verification. The first part is printed where it happens (in red,
 # by Agent._verification_failed or compaction); the REPL adds VERIFICATION_NEXT, which -p has no use for.
 DISCARDED = "it was discarded and nothing it asked for was run"
 SUB_SUMMARY = "a sub-agent's conversation summary"  # what failed when a sub-agent's auto-compaction did
 # what the REPL adds instead of VERIFICATION_NEXT when the connection dropped (no doubt about the enclave)
-DROP_NEXT = "Your next message verifies the enclave again before anything is sent."
+DROP_NEXT = "Nothing from it was used. Send your message again to retry; the enclave's attestation still holds."
 VERIFICATION_NEXT = ("Your next message will verify the enclave again from scratch before anything is sent. "
                      "If this keeps happening, stop and run /attest.")
 # what the REPL adds instead when the config policy met a setting it does not know (policy_outdated)
@@ -216,12 +245,7 @@ def verification_failed_text(reason: str = "", *, utf8: bool = True, what: str =
     terminal does not take UTF-8."""
     reason = " ".join(reason.split()).rstrip(".")
     sign = "⚠" if utf8 else "!"
-    if connection_dropped(reason):  # the network, not a doubt about the enclave: said plainly (still fail-closed)
-        if what == "that reply" and outcome == DISCARDED:
-            return (f"{sign} The connection to the enclave dropped mid-reply; the partial reply was discarded and "
-                    "nothing it asked for was run.")
-        return f"{sign} The connection to the enclave dropped in the middle of {what}, so {outcome}."
-    if policy_outdated(reason):  # not a doubt about the enclave either: a release this version can't judge yet
+    if policy_outdated(reason):  # not a doubt about the enclave: a release this version can't judge yet
         plain = reason[reason.index(configpolicy.OUTDATED):]
         stopped = ", and this turn was stopped" if outcome.endswith("this turn was stopped") else ""
         return f"{sign} {plain[:1].upper()}{plain[1:]}. Nothing was sent to that enclave{stopped}."
@@ -233,11 +257,6 @@ def policy_outdated(reason: object) -> bool:
     """Whether a verification failure is the config policy meeting a setting it has not reviewed yet
     (configpolicy.OUTDATED): the remedy is updating shh-code, not /attest."""
     return configpolicy.OUTDATED in str(reason)
-
-
-def connection_dropped(reason: object) -> bool:
-    """Whether a verification failure's reason is a reply cut off by the network (backends.ConnectionDropped)."""
-    return str(reason).startswith(CONNECTION_DROPPED)
 
 
 @dataclass
@@ -291,7 +310,11 @@ class TurnResult:
     status: str
     text: str = ""
     tool: str = ""  # status "denied": the tool whose call was denied
-    dropped: bool = False  # status "verification_failed": it was the connection dropping mid-reply
+    dropped: bool = False  # status "backend_error": it was the connection dropping mid-reply
+    # status "done": the final answer still hit max_tokens after the continuations and ends with CUT_MARK;
+    # status "cut": nothing usable came (CUT_IN_CALL, CUT_IN_REASONING), `reason` says which
+    cut: bool = False
+    reason: str = ""
     outdated: bool = False  # status "verification_failed": the config policy does not know a setting yet
 
     @property
@@ -345,8 +368,14 @@ class Agent:
                  sessions: ModelSessions | None = None, project_instructions: str | None = None,
                  effort: str | None = None, compact_threshold: float = 0.8,
                  on_compaction: Callable[[dict], None] | None = None, memory: Memory | None = None,
-                 mode: str = CODE, web: WebAccess | None = None, lazy_instructions: Any = None) -> None:
+                 mode: str = CODE, web: WebAccess | None = None, lazy_instructions: Any = None,
+                 steps: bool = False, history_search: bool = False) -> None:
         self.backend = backend
+        # SearchHistory (historysearch.py) over this agent's own conversation (settings "history_search")
+        self.history_search = history_search
+        self.archive: list[dict] = []  # the messages compactions replaced, oldest first
+        # the Steps tool (ordered steps that stop at the first failure) is offered in code mode (settings "steps")
+        self.steps = steps
         # one attested backend per model for the run (/model, sub-agents on another model); None: this one only
         self.sessions = sessions
         self._model = _model_of(backend, sessions)
@@ -387,6 +416,9 @@ class Agent:
 
             permissions.bash_sandbox = BashSandbox()
         self.depth = depth
+        # messages the user typed while this turn runs (msgqueue.py): set by the interactive REPL on the main
+        # agent only; returns the queued plain messages, taking them off the queue. None: -p, pipes, sub-agents
+        self.queued: Callable[[], list[str]] | None = None
         if mode not in MODES:
             raise ValueError(f"mode must be one of {', '.join(MODES)}")
         self.mode = mode
@@ -395,6 +427,11 @@ class Agent:
         # this agent's own todo list behind the same TodoWrite schema (so the prompt prefix stays shared)
         self.todos = TodoList()
         self.sub_todos: dict[str, TodoList] = {}  # label -> todo list of a sub-agent of this agent
+        self._todos_shown: tuple | None = None  # the list as the checklist last printed it (todoview.checklist)
+        self._turn_calls = 0  # tool calls of the current turn, TodoWrite not counted (the status line)
+        self._last_doing = ""  # "editing parser.py": the last of them, for the status line without a todo list
+        # TodoWrite calls so far, and how many of them came in a reply with no other call (a turn of their own)
+        self.todo_stats = {"updates": 0, "alone": 0}
         self.memory = memory
         # web access (web/webtools.py): None, or the run's WebAccess shared with sub-agents; its tools are only
         # registered when it was enabled at startup
@@ -435,8 +472,17 @@ class Agent:
         self.oneshot = False  # a -p run: the refusal message says how to go on from the shell, not the REPL
         self.native = bool(getattr(backend, "native_tools", False))
         self._native_calls: list[dict] = []
+        self._continuing = False  # asking a cut reply to go on: no auto-compaction in between (_continue_cut)
+        self._failed_sends = 0  # sends of the current reply that failed so far (_stream_retrying)
+        self.last_reply_cut = False  # the last reply still hit max_tokens after the continuations
+        self.partial_text = ""  # the text of a reply that was cut and could not be finished (for partial work)
+        # the reasoning of the last verified reply (a sub-agent whose answer came only as reasoning reports it)
+        self.last_reasoning = ""
+        self._no_tools = False  # the next request goes out without tools (a sub-agent asked for its report)
         self._prefetched: dict[str, Future] = {}  # call id -> no-prompt call of this batch already started
         self._box: BatchBox | None = None  # the counts of the batch on screen (two or more calls; batchbox.py)
+        self._step_prefix = ""  # in front of a step's call line while it runs ("2/3 ", _run_steps)
+        self._steps_run: set[str] = set()  # Steps calls of this batch that _run_steps took on (their steps are counted)
         self._pool: ThreadPoolExecutor | None = None
         self.history: list[dict] = []
         # every reply that passed verification, sub-agents' included (shared with them, like usage):
@@ -496,6 +542,9 @@ class Agent:
                      for n, t in tools.items()}
         if TODO_TOOL_NAME in tools:
             tools = {n: (make_todo_tool(self.todos) if n == TODO_TOOL_NAME else t) for n, t in tools.items()}
+        tools = {n: t for n, t in tools.items() if n != STEPS_TOOL_NAME}
+        if self.steps and self.mode != CHAT:  # after the rest, so the tool list without it is unchanged
+            tools = {**tools, STEPS_TOOL_NAME: STEPS_TOOL}
         # saved memories (memory.py): MemoryRead for every agent, the write tools only for the main agent and
         # only when memory is writable; they go last so the rest of the tool list (and the prompt) is unchanged
         if memory is not None:
@@ -511,6 +560,10 @@ class Agent:
         tools = {n: t for n, t in tools.items() if n not in WEB_TOOL_NAMES}
         if self.web is not None and self.web.enabled:
             tools = {**tools, **WEB_TOOLS}
+        # SearchHistory goes last of all, so the tool list (and the prompt) without it is unchanged
+        tools = {n: t for n, t in tools.items() if n != historysearch.NAME}
+        if self.history_search:
+            tools = {**tools, historysearch.NAME: historysearch.make_tool(self)}
         return tools
 
     def set_mode(self, mode: str, *, memory: Memory | None, project_instructions: str | None,
@@ -529,13 +582,22 @@ class Agent:
     def system_prompt(self) -> str:
         if self.mode == CHAT:
             return build_chat_system_prompt(self.tools, native=self.native)
-        return build_system_prompt(self.cwd, self.tools, native=self.native, main=self.depth == 0)
+        return build_system_prompt(self.cwd, self.tools, native=self.native, main=self.depth == 0,
+                                   user_shell=self.user_shell_offered())
+
+    def user_shell_offered(self) -> bool:
+        """Whether the user can run "! <command>" in this conversation (usershell.py): the main agent of a code-mode
+        run with a prompt (not -p) that is not sealed. Only then does the system prompt mention it."""
+        return (self.mode != CHAT and self.depth == 0 and not getattr(self.ui, "oneshot", False)
+                and not getattr(getattr(self.permissions, "bash_sandbox", None), "sealed", False))
 
     def reset(self) -> None:
         self.history = [{"role": "system", "content": self.system_prompt()}]
+        self.archive = []
         self.web_tainted = False
         self._compact_retry_at = None
         self.todos.replace([])
+        self._todos_shown = None
         self.sub_todos.clear()
         self.agent_reports.clear()
         self._lazy_done: set[str] = set()  # real paths of the lazily loaded instruction files in the history
@@ -550,7 +612,45 @@ class Agent:
 
         self._lazy_done, self._lazy_chars = loaded_in(self.history)
 
-    def restore(self, messages: list[dict], todos: list | None = None) -> None:
+    def reload_instructions(self) -> dict | None:
+        """At a compaction, before the summary message is built: read the instruction files again from disk, with
+        the loader and rules of startup (same directory, order, scope, budget, warnings), so edits made during
+        the session apply from here on. The fresh reading replaces project_instructions whatever it holds (an
+        unreadable or oversize file gets its startup warning; the old copy is never kept in silence), and the
+        sub-agents started after this get it too. Returns {"files", "changes", "line"} for the caller to show
+        and record ("line": the dim note, "" when nothing changed and not verbose), or None in chat mode, which
+        has no instructions."""
+        if self.mode == CHAT:
+            return None
+        from .instructions import gitignore_hint, load, reload_changes
+        from .prompt import context_instructions, escaped_instructions
+
+        try:
+            found = load(self.cwd, scope=self.scope)
+        except (OSError, ValueError, RuntimeError) as e:  # not expected: load() turns a bad file into a warning
+            self.ui.warn(f"warning: could not read the instruction files again ({e}); the conversation keeps "
+                         "the copy it had")
+            return None
+        # what the conversation held: the <context> block of its first message (after a resume, as saved)
+        first = self.history[1].get("content") if len(self.history) > 1 else None
+        held = (context_instructions(first) if isinstance(first, str) and first.startswith("<context>")
+                else escaped_instructions(self.project_instructions))
+        self.project_instructions = found.text
+        if self.depth == 0 and self.lazy_instructions is not None:
+            # the files read now are in the context: lazy loads leave them (and their imports) out
+            self.lazy_instructions.startup = frozenset(found.real)
+        for w in found.warnings:
+            self.ui.warn(w)
+        hint = gitignore_hint(found, self.cwd, self.scope)
+        if hint:
+            self.ui.info(hint)
+        changes = reload_changes(held, escaped_instructions(found.text), self.cwd)
+        line = (f"instructions reloaded: {', '.join(changes)}" if changes
+                else "instructions reloaded (unchanged)" if self.verbose else "")
+        return {"files": list(found.loaded), "changes": changes, "line": line}
+
+    def restore(self, messages: list[dict], todos: list | None = None, reports: list[dict] | None = None,
+                todos_now: str | None = None, earlier: list[dict] | None = None) -> None:
         """Continue a saved conversation: a fresh system prompt, then the saved messages as they were sent before,
         except that a <shh_code_note> tag in tool output is defused (_defuse_saved_notes). A conversation with
         native tool calls cannot go to a backend that emulates them."""
@@ -559,6 +659,9 @@ class Agent:
                              "(--backend tinfoil)")
         self.reset()
         self.history += [_defuse_saved_notes(dict(m)) for m in messages if m.get("role") != "system"]
+        # what compactions replaced before the restored messages (historysearch.earlier_messages), for SearchHistory
+        historysearch.archive_add(self.archive, [_defuse_saved_notes(dict(m)) for m in earlier or []
+                                                 if m.get("role") != "system"])
         self.sync_lazy_instructions()  # their lazy loads are part of the conversation and stay in it
         highest = 0
         for m in messages:
@@ -567,13 +670,32 @@ class Agent:
                 if isinstance(i, str) and i.startswith("call_") and i[5:].isdigit():
                     highest = max(highest, int(i[5:]))
         self._call_counter = max(self._call_counter, highest)
+        self._restore_reports(messages, reports or [])
         # web content in the saved messages; callers add what the session's audit records say (session_tainted)
         self.web_tainted = any(WEB_RESULT_OPEN in str(m.get("content") or "") for m in messages)
         if todos:
             try:
-                self.todos.replace(todos)
+                self.todos.replace(todos, todos_now if isinstance(todos_now, str) else None)
             except Exception:  # noqa: BLE001 - a todo list that no longer validates is simply not restored
                 pass
+            self._todos_shown = self.todos.state()  # /todos shows it; the checklist waits for a change
+
+    def _restore_reports(self, messages: list[dict], reports: list[dict]) -> None:
+        """The saved sub-agent reports (the session's subagent_summary records) back under their labels, so a
+        truncation note in the saved messages still reads the rest through AgentResult; and new sub-agents are
+        numbered after every label the conversation has used, so an old note never reads a new report."""
+        highest = 0
+        for r in reports:
+            label, text = r.get("label"), r.get("report")
+            if isinstance(label, str) and isinstance(text, str):
+                self.keep_report(label, text)
+        labels = [r.get("label") for r in reports]
+        labels += _AGENT_LABEL_RE.findall("\n".join(str(m.get("content") or "") for m in messages))
+        for label in labels:
+            n = str(label or "").rpartition("#")[2]
+            if n.isdigit():
+                highest = max(highest, int(n))
+        self._agent_seq = max(self._agent_seq, highest)
 
     # ------------------------------------------------------------ model, effort, context
 
@@ -651,7 +773,7 @@ class Agent:
         """Before a request: compact first if the context is above the threshold. Returns a TurnResult when
         the turn must end (cancelled, or the summary failed verification)."""
         window = self.context_window()
-        if not window or self.compact_threshold <= 0:
+        if not window or self.compact_threshold <= 0 or self._continuing:
             return None
         used = self.context_tokens()
         limit = self.compact_threshold * window
@@ -686,6 +808,9 @@ class Agent:
                 raise e
             return self._verification_failed()
         if result.status == "provider_refused" and isinstance(result.error, ProviderRefusal):
+            if self.raise_verification and result.error.kind == RATE_LIMIT:
+                self.refusal = result.error  # only this sub-agent fails (see _stream_one_reply)
+                return TurnResult("provider_refused", reason=rate_limited_text(result.error))
             if self.raise_verification:
                 self._stop_siblings()
                 raise result.error
@@ -707,9 +832,34 @@ class Agent:
 
     # ------------------------------------------------------------ todos
 
-    def todo_segment(self) -> str:
-        """The status-line segment: the todo in progress, shortened."""
-        return short_todo(self.todos.current(), 40)
+    def todo_segment(self) -> list:
+        """The status-line segment (todoview.status_variants): the step in hand and the next, the turn's time
+        and calls; without a todo list, after a long run, the time, calls and what the last call did."""
+        timing = getattr(self, "turn_timing", None)
+        elapsed = self.clock() - timing.started if timing is not None and timing.ended is None else None
+        if elapsed is None:
+            return []
+        return status_variants(self.todos, elapsed, self._turn_calls, self._last_doing,
+                               utf8=getattr(self.ui, "utf8", True) is True)
+
+    def _todo_call(self, call: ToolCall) -> tuple[str, str]:
+        """A TodoWrite call: no tool line and no permission; the checklist (todoview.checklist) when the list
+        changed, on the main agent's screen only (a sub-agent's row shows its step), and with -p only with
+        --verbose. Its result is the short acknowledgement."""
+        ok, text = run_tool(call.name, call.arguments, self.cwd, self.tools, access=_scope.Access(self.scope))
+        if not ok:
+            self.ui.set_status(IDLE)
+            self.ui.warn(f"  TodoWrite refused: {clean_todo_text(text, 200)}")
+            return "error", text
+        self.todo_stats["updates"] += 1
+        if self.depth == 0 and (self.verbose or not getattr(self.ui, "oneshot", False)):
+            lines = checklist(self.todos, self._todos_shown, utf8=getattr(self.ui, "utf8", True) is True)
+            if lines:
+                self.ui.set_status(IDLE)
+                for line in lines:
+                    self.ui.info(line)
+        self._todos_shown = self.todos.state()
+        return "ok", text
 
     def keep_report(self, label: str, text: str) -> None:
         self.agent_reports[label] = text
@@ -722,7 +872,7 @@ class Agent:
             self.sub_todos.pop(next(iter(self.sub_todos)))
 
     def todo_report(self) -> str:
-        """Text for /todos: this agent's list, then those of sub-agents that wrote one."""
+        """Text for /todos (and /plan): this agent's list, then those of sub-agents that wrote one."""
         parts = [f"main:\n{_indent(self.todos.render())}"]
         for label, todos in list(self.sub_todos.items()):
             if todos.items():
@@ -754,6 +904,31 @@ class Agent:
         else:
             self.history.append({"role": "user", "content": content})
 
+    def deliver_queued(self) -> bool:
+        """At a safe point inside a turn (a tool round's results are in, the next request is about to go): the
+        messages the user queued meanwhile go into the history as one user message (msgqueue.delivery_text),
+        shown on screen as the user's. Emulated tool calls put their results in a user message, which this
+        one joins (_add_user keeps the roles alternating). The main agent only; True if anything went."""
+        if self.depth != 0 or self.queued is None:
+            return False
+        try:
+            messages = self.queued()
+        except Exception:  # noqa: BLE001 - a broken queue must never break the turn
+            return False
+        if not messages:
+            return False
+        from .msgqueue import delivery_text
+
+        text = delivery_text(messages)
+        self.ui.user_message(text)
+        self._add_user(text)
+        return True
+
+    def add_user_shell(self, block: str) -> None:
+        """A command the user ran with "! <command>" (usershell.block): into the conversation as part of the
+        user's next message, so the model sees it then; it starts no reply by itself."""
+        self._add_user(block)
+
     def memory_index(self) -> str | None:
         """The saved memories' index for the <context> block (None without memory or memories)."""
         return self.memory.index() if self.memory is not None else None
@@ -779,6 +954,7 @@ class Agent:
         self._denial = None
         self.refusal = None
         self.cancel_noticed = False  # set when this turn has said on screen that it was stopped
+        self._turn_calls, self._last_doing = 0, ""
         if self.depth == 0:
             self.turn_timing = TurnTiming(self.clock())
             self.turn_cost_mark, self.turn_cost_end = self.usage.begin_turn(), None
@@ -787,6 +963,8 @@ class Agent:
             self.subagent_reports.clear()
             self.web_log.clear()
             self.instructions_log.clear()
+            if self.web is not None:
+                self.web.new_turn()
         result = None
         try:
             result = self._run_native_turn() if self.native else self._run_emulated_turn()
@@ -1022,6 +1200,9 @@ class Agent:
         if rec is not None and rec.changes and rec.result is not None:
             status, text = rec.result
             return status, escape_shh_tags(text)
+        if call_id in self._agent_results:  # a sub-agent that finished before its batch was stopped keeps its report
+            status, text = self._agent_results.pop(call_id)
+            return status, escape_shh_tags(text)
         return "error", why
 
     def _pending_with_warning(self, call_id: str, why: str) -> tuple[str, str]:
@@ -1053,7 +1234,8 @@ class Agent:
                 return reply
             # sub-agents parse every tool name, so a call to one they lack gets an error result, not a repair
             # memory tools are parsed too, so a call to one this agent lacks is refused with a reason (_refusal)
-            known = [*(self.tools if self.depth == 0 else [*BASE_TOOLS, AGENT_TOOL_NAME, AGENT_RESULT_NAME]),
+            sub_known = [*BASE_TOOLS, AGENT_TOOL_NAME, AGENT_RESULT_NAME, STEPS_TOOL_NAME, historysearch.NAME]
+            known = [*(self.tools if self.depth == 0 else sub_known),
                      *(n for n in MEMORY_TOOL_NAMES if n not in self.tools or self.depth), *WEB_TOOL_NAMES]
             known = list(dict.fromkeys(known))
             parsed = parse_tool_calls(reply, known)
@@ -1074,7 +1256,7 @@ class Agent:
                 continue
 
             if not parsed.calls:
-                return TurnResult("done", parsed.text)
+                return TurnResult("done", parsed.text, cut=self.last_reply_cut)
 
             iterations += 1
             results, interrupted = self._run_calls(parsed)
@@ -1088,6 +1270,7 @@ class Agent:
                 return TurnResult("denied", parsed.text, tool=self._denial[0])
             if self._limit_reached(iterations):
                 return TurnResult("max_iterations", parsed.text)
+            self.deliver_queued()
 
     def _run_native_turn(self) -> TurnResult:
         iterations = 0
@@ -1103,7 +1286,7 @@ class Agent:
                                      for c in raw_calls]
             self.history.append(msg)
             if not raw_calls:
-                return TurnResult("done", reply)
+                return TurnResult("done", reply, cut=self.last_reply_cut)
             iterations += 1
             calls: list[dict] = []
             seen: set[str] = set()
@@ -1130,7 +1313,7 @@ class Agent:
                         status, text, interrupted = self._native_call(c, calls[i:])
                         if interrupted:
                             self._cancel_pending()
-                    self._batch_result(status, text)
+                    self._count_result(parsed_calls[i], status, text)
                     text = self._with_warning(c["id"], self._with_instructions(parsed_calls[i], status, text))
                     self.history.append({"role": "tool", "tool_call_id": c["id"],
                                          "content": _status_text(status, text)})
@@ -1146,6 +1329,7 @@ class Agent:
                 return TurnResult("denied", reply, tool=self._denial[0])
             if self._limit_reached(iterations):
                 return TurnResult("max_iterations", reply)
+            self.deliver_queued()
 
     # ------------------------------------------------------------ instructions loaded on the way
 
@@ -1154,6 +1338,8 @@ class Agent:
         output itself is defused (tools.escape_shh_tags), and a file tool call that went through gets the
         instruction files of the directories below the working directory that it reached for the first time
         (instructions.load_lazy)."""
+        if call is not None and call.id in self._steps_run:  # escaped step by step, with each step's own block
+            return text
         escaped = escape_shh_tags(text)
         if call is None or status != "ok" or self.lazy_instructions is None or call.name not in _scope.SCOPED_TOOLS:
             return escaped
@@ -1221,9 +1407,15 @@ class Agent:
             self.ui.warn(f"  {name}: the arguments are not a JSON object; not run.")
             return "error", "arguments must be a JSON object; nothing was run, please resend the call", False
         call = ToolCall(name, args, c["id"])
+        if name == TODO_TOOL_NAME:
+            return (*self._todo_call(call), False)
+        self._turn_calls += 1
+        self._last_doing = doing(name, args)
         try:
             if name == AGENT_TOOL_NAME:
                 return (*self._agent_call(call, list(map(_native_agent_call, rest))), False)
+            if name == STEPS_TOOL_NAME:
+                return (*self._run_steps(call), False)
             if call.id in self._prefetched:
                 return (*self._collect(call), False)
             self.ui.set_status(IDLE)
@@ -1505,24 +1697,126 @@ class Agent:
         """Stream one reply. Returns the full text, or a TurnResult when the turn must end."""
         speech = self._speech()
         if speech is None:
-            return self._stream_one_reply()
+            return self._stream_whole_reply()
         self.ui.on_shown = speech.feed  # speak only what the screen shows (and the gate allows)
         try:
-            return self._stream_one_reply()
+            return self._stream_whole_reply()
         finally:
             self.ui.on_shown = None
 
-    def _stream_one_reply(self) -> str | TurnResult:
+    def _stream_whole_reply(self) -> str | TurnResult:
+        """One reply, asked to go on when it hit max_tokens (_continue_cut)."""
+        self.last_reply_cut = False
+        self.partial_text = ""
+        self._failed_sends = 0  # one budget of MAX_ATTEMPTS failed sends for the reply and its continuations
+        reply = self._stream_retrying()
+        if isinstance(reply, TurnResult) or getattr(self.backend, "last_finish_reason", None) != "length":
+            return reply
+        return self._continue_cut(reply)
+
+    def _stream_retrying(self) -> str | TurnResult:
+        """_stream_one_reply, sent again when a sub-agent's reply broke off half way (ConnectionDropped after
+        part of it arrived; the backend itself resends what failed before anything arrived). What arrived is
+        thrown away, never used, and the request goes out again after the backend has attested the enclave again
+        (a drop mid-reply takes the session out of use), so the reply is checked from scratch. The main agent
+        does not do this: its text is on the screen already, so its turn ends with a plain message instead.
+
+        The agent and the backend share one budget: the backend is told how many sends of this reply have
+        failed so far (share_attempts) and counts on from there, so a reply, its resends, the backend's own
+        retries and the continuations of a cut reply (_continue_cut) together fail at most MAX_ATTEMPTS times."""
+        while True:
+            reply = self._stream_one_reply()
+            if not isinstance(reply, _Dropped):
+                if not isinstance(reply, TurnResult):
+                    self._failed_sends = max(self._failed_sends, int(getattr(self.backend, "failed_sends", 0) or 0))
+                return reply
+            self._failed_sends = max(self._failed_sends + 1, reply.error.attempts)
+            if self._failed_sends >= MAX_ATTEMPTS or self._cancelled():
+                return self._transport_failed(reply.error, attempts=self._failed_sends)
+            delay = jittered(RETRY_DELAYS[min(self._failed_sends - 1, len(RETRY_DELAYS) - 1)])
+            why = (f"{CONNECTION_DROPPED}; retrying in {delay:.0f}s "
+                   f"(attempt {self._failed_sends + 1} of {MAX_ATTEMPTS})")
+            self.ui.set_status(WAIT, why)
+            self.ui.note(why)
+            if self._retry_wait(delay):
+                return TurnResult("cancelled")
+
+    def _retry_wait(self, delay: float) -> bool:
+        """Wait before sending a reply again; True if the batch was stopped meanwhile."""
+        if self.cancel is not None:
+            return self.cancel.wait(delay)
+        time.sleep(delay)
+        return False
+
+    def _transport_failed(self, e: TransportError, *, attempts: int = 1) -> TurnResult:
+        """The request could not get through (a busy front end, the network), after every retry: one plain
+        line, and the turn (or this sub-agent) ends. Never a verification failure: nothing of a reply was used."""
+        text = str(e)
+        if attempts > 1 and "gave up after" not in text:
+            text += f"; gave up after {attempts} attempts"
+        dropped = isinstance(e, ConnectionDropped)
+        if dropped and self.depth == 0:
+            sign = "⚠" if getattr(self.ui, "utf8", True) else "!"
+            self.ui.error(f"{sign} The connection to the enclave dropped mid-reply; the partial reply was discarded "
+                          "and nothing it asked for was run.")
+        else:
+            self.ui.error(f"Couldn't get a reply: {text}.")
+        return TurnResult("backend_error", reason=text, dropped=dropped)
+
+    def _continue_cut(self, reply: str) -> str | TurnResult:
+        """The reply stopped at max_tokens (finish_reason "length"). A tool call it was writing is incomplete and
+        is not run (CUT_IN_CALL); a reply with no text at all spent the cap on reasoning (CUT_IN_REASONING); both
+        end the turn with a clear reason. A final answer is asked to go on, up to MAX_CONTINUATIONS times, and
+        the parts are joined; if it is still cut after that, CUT_MARK goes at its end and last_reply_cut is set."""
+        if self._native_calls:
+            return self._cut(CUT_IN_CALL, reply)
+        if not reply.strip():
+            return self._cut(CUT_IN_REASONING, reply)
+        parts = [reply]
+        for _ in range(MAX_CONTINUATIONS):
+            self.history.append({"role": "assistant", "content": "".join(parts)})
+            self.history.append({"role": "user", "content": CONTINUE_PROMPT})
+            self._continuing = True
+            try:
+                more = self._stream_retrying()
+            finally:
+                self._continuing = False
+                del self.history[-2:]
+            if isinstance(more, TurnResult):
+                self.partial_text = "".join(parts)
+                return more
+            parts.append(more)
+            if getattr(self.backend, "last_finish_reason", None) != "length":
+                return "".join(parts)
+            if self._native_calls:  # it went on into a tool call and was cut inside that one
+                return self._cut(CUT_IN_CALL, "".join(parts))
+        self.last_reply_cut = True
+        self.ui.ensure_newline()
+        self.ui.warn(CUT_MARK)
+        return "".join(parts).rstrip() + "\n\n" + CUT_MARK
+
+    def _cut(self, reason: str, text: str) -> TurnResult:
+        self._native_calls = []
+        self.partial_text = text
+        hint = ("raise --max-tokens or lower --effort" if self.depth == 0
+                else "raise the Agent call's max_tokens or lower its effort")
+        self.ui.ensure_newline()
+        self.ui.error(f"Stopped: {reason} ({hint}).")
+        return TurnResult("cut", text, reason=reason)
+
+    def _stream_one_reply(self) -> str | TurnResult | _Dropped:
         content: list[str] = []
         filt = StreamFilter()
         shown_calls = 0
         in_reasoning = False
+        reasoning: list[str] = []
         stream = None
         thought = 0
         thought_chars = 0
         writing = False
         received = False  # the request reached the server: count its tokens even if the reply is cut off
         self._native_calls = []
+        self.last_reasoning = ""
         if self._cancelled():
             return TurnResult("cancelled")
         stop = self._auto_compact()
@@ -1535,10 +1829,14 @@ class Agent:
         timing = ReplyTiming(self.clock())
         if self.depth == 0 and hasattr(self.ui.status, "set_anchor"):
             self.ui.status.set_anchor(timing.started)  # the status line counts from the start of the reply
+        share = getattr(self.backend, "share_attempts", None)
+        if share is not None:
+            share(self._failed_sends)  # sends of this reply that failed already: the backend counts on from there
         try:
             if self.native:
                 stream = self.backend.chat_stream(list(self.history), max_tokens=self.max_tokens,
-                                                  tools=self.tool_schemas(), **self._sampling())
+                                                  tools=None if self._no_tools else self.tool_schemas(),
+                                                  **self._sampling())
             else:
                 stream = self.backend.chat_stream(list(self.history), max_tokens=self.max_tokens,
                                                   **self._sampling())
@@ -1553,6 +1851,7 @@ class Agent:
                     continue
                 if event.kind == "reasoning":
                     thought_chars += len(event.text or "")
+                    reasoning.append(event.text or "")
                     if self.show_reasoning and event.text:
                         in_reasoning = True
                         self.ui.write(event.text, "dim")
@@ -1617,7 +1916,7 @@ class Agent:
             dropped = self.ui.discard_reply()
             self.ui.ensure_newline()
             if dropped:
-                self.ui.warn(f"{dropped} characters of unverified text discarded (never shown).")
+                self.ui.warn(f"{approx_tokens(dropped)} of unverified text discarded (never shown).")
             return self._verification_failed(str(e))
         except ProviderRefusal as e:  # out of credit, key rejected, rate limited: the turn ends, the model is not told
             self.ui.set_status(IDLE)
@@ -1626,7 +1925,11 @@ class Agent:
                 speech.abort()
             self._native_calls = []
             self.ui.discard_reply()
-            if self.raise_verification:  # a sub-agent: stop the batch, the parent's turn shows the message
+            if self.raise_verification and e.kind == RATE_LIMIT:
+                # a sub-agent still rate limited after the backend's retries: it alone fails, its siblings go on
+                self.refusal = e
+                return TurnResult("provider_refused", reason=rate_limited_text(e))
+            if self.raise_verification:  # out of credit, key rejected: stop the batch, the parent's turn says it
                 self._stop_siblings()
                 raise
             if self._cancelled():
@@ -1634,6 +1937,21 @@ class Agent:
                 return TurnResult("cancelled")
             self.refusal = e
             return TurnResult("provider_refused")
+        except TransportError as e:  # a busy front end or the network, after the backend's own retries
+            self.ui.set_status(IDLE)
+            self._clear_anchor()
+            if speech is not None:
+                speech.abort()
+            self._native_calls = []
+            self._record_cancelled(received, content, thought_chars)  # the prompt was probably billed
+            self.ui.discard_reply()  # never used: what arrived of a broken reply is not shown either
+            self.ui.ensure_newline()
+            if self._cancelled():
+                return TurnResult("cancelled")
+            if isinstance(e, ConnectionDropped) and self.depth > 0:
+                return _Dropped(e)  # _stream_retrying sends it again
+            # e.attempts counts on from the sends of this reply that failed before (share_attempts)
+            return self._transport_failed(e, attempts=max(e.attempts, self._failed_sends + 1))
         except (BackendError, SamplingError) as e:  # SamplingError: the backend refused a parameter before sending
             self.ui.set_status(IDLE)
             self._clear_anchor()
@@ -1675,6 +1993,7 @@ class Agent:
         if self.depth == 0 and self.turn_timing is not None:
             self.turn_timing.replies.append(timing)
         self._verified(line + self._reply_stats(timing, content))
+        self.last_reasoning = "".join(reasoning)  # verified with the rest of the reply
         return "".join(content)
 
     def _clear_anchor(self) -> None:
@@ -1697,10 +2016,12 @@ class Agent:
 
     def _record_cancelled(self, received: bool, content: list[str], thought_chars: int) -> None:
         """Count a reply cut off by Ctrl-C or a stopped batch: the server's usage if it sent any before the
-        cut, else an estimate, once something came back (so the prompt was processed). Marked as cancelled."""
-        usage = getattr(self.backend, "last_usage", None)
-        if not received and not usage:
+        cut, else an estimate, but only once something came back (so the prompt was processed). Nothing
+        received means nothing was billed, and any usage the backend still holds belongs to an earlier reply.
+        Marked as cancelled."""
+        if not received:
             return
+        usage = getattr(self.backend, "last_usage", None)
         provenance = getattr(self.backend, "usage_provenance", "unverified") if usage else ESTIMATED
         self.usage.record_response(self.label, usage, provenance, messages=self.history,
                                    reply_chars=sum(map(len, content)) + thought_chars, cancelled=True,
@@ -1714,15 +2035,15 @@ class Agent:
             self.ui.info(line)
 
     def _reply_stats(self, timing: ReplyTiming, content: list[str]) -> str:
-        """' · 3.2s · first token 0.8s · 52 tok/s · 41 tokens' for the --verbose per-reply line (characters if
-        the server sent no usage)."""
+        """' · 3.2s · first token 0.8s · 52 tok/s · 41 tokens' for the --verbose per-reply line (estimated from
+        the characters, '~40 tokens', if the server sent no usage)."""
         stats = f" · {timing.describe()}"
         usage = getattr(self.backend, "last_usage", None)
         tokens = usage.get("completion_tokens") if isinstance(usage, dict) else None
         if isinstance(tokens, int) and not isinstance(tokens, bool):
             return stats + f" · {tokens} tokens"
         chars = sum(len(c) for c in content)
-        return stats + (f" · {chars} chars" if chars else "")
+        return stats + (f" · {approx_tokens(chars)}" if chars else "")
 
     def _verification_failed(self, problem: str | None = None, *, what: str = "that reply",
                              outcome: str = DISCARDED) -> TurnResult:
@@ -1732,7 +2053,9 @@ class Agent:
         if problem is not None:
             self.ui.error(verification_failed_text(problem, utf8=getattr(self.ui, "utf8", True), what=what,
                                                    outcome=outcome))
-        return TurnResult("verification_failed", dropped=problem is not None and connection_dropped(problem),
+        # never a dropped connection: that is a TransportError (TurnResult "backend_error", dropped), whatever
+        # a verification failure's message says
+        return TurnResult("verification_failed",
                           outdated=problem is not None and policy_outdated(problem))
 
     def _verification_problem(self, v: ResponseVerification | None) -> str:
@@ -1765,11 +2088,12 @@ class Agent:
         for call in parsed.calls:
             self._call_counter += 1
             call.id = f"call_{self._call_counter}"
+        todo = TODO_TOOL_NAME in self.tools
         self._begin_batch(parsed.calls)
         stopped = True  # also when an exception (a failed verification, a refusal) leaves the batch
 
         def add(call: ToolCall, status: str, text: str) -> None:
-            self._batch_result(status, text)
+            self._count_result(call, status, text)
             text = self._with_warning(call.id, self._with_instructions(call, status, text))
             results.append(_result_block(call.name, call.id, status, text))
 
@@ -1786,9 +2110,16 @@ class Agent:
                     self.ui.warn(f"  {refusal}")
                     add(call, "error", refusal)
                     continue
+                if call.name != TODO_TOOL_NAME:
+                    self._turn_calls += 1
+                    self._last_doing = doing(call.name, call.arguments)
                 try:
-                    if call.name == AGENT_TOOL_NAME:
+                    if call.name == TODO_TOOL_NAME and todo:
+                        status, text = self._todo_call(call)
+                    elif call.name == AGENT_TOOL_NAME:
                         status, text = self._agent_call(call, parsed.calls[i:])
+                    elif call.name == STEPS_TOOL_NAME:
+                        status, text = self._run_steps(call)
                     elif call.id in self._prefetched:
                         status, text = self._collect(call)
                     else:
@@ -1814,7 +2145,8 @@ class Agent:
         pure tools). TodoWrite and Agent keep their own, ordered paths."""
         tool = self.tools.get(call.name)
         return (tool is not None and not tool.gated and call.name not in GATED_TOOLS
-                and call.name not in (AGENT_TOOL_NAME, TODO_TOOL_NAME) and not self._refusal(call.name)
+                and call.name not in (AGENT_TOOL_NAME, TODO_TOOL_NAME, STEPS_TOOL_NAME)
+                and not self._refusal(call.name)
                 and isinstance(call.arguments, dict)
                 # a path outside the allowed directories needs a question, a refused one a message: in order
                 and all(state == "ok" for _t, state, _r, _w in self._scope_targets(call)))
@@ -1823,10 +2155,16 @@ class Agent:
         """Before the calls of one reply: two or more get a box on screen (batchbox.py), opened here."""
         self._prefetched = {}
         self._box = None
-        if len(calls) >= 2:
+        self._steps_run = set()
+        if calls and todo_calls(calls) == len(calls):  # a reply that only updated the todo list
+            self.todo_stats["alone"] += len(calls)
+        ordered = sum(self._steps_in(c) for c in calls)  # a Steps call counts as its steps
+        # a Steps call counts as its steps; a TodoWrite call shows as the checklist, not as a call of the box
+        shown = len(calls) - sum(1 for c in calls if self._steps_in(c)) + ordered - todo_calls(calls)
+        if shown >= 2:
             utf8 = getattr(self.ui, "utf8", False) is True
-            self._box = BatchBox(len(calls), self.clock(), utf8=utf8)
-            line = start_line(len(calls), self._parallel_count(calls), utf8=utf8)
+            self._box = BatchBox(shown, self.clock(), utf8=utf8)
+            line = start_line(shown, self._parallel_count(calls), utf8=utf8, ordered=ordered)
             opener = getattr(self.ui, "open_box", None)
             opener(line) if opener is not None else self.ui.info(line)
 
@@ -1843,6 +2181,7 @@ class Agent:
             return "safe" if self._is_safe(c) else ""
 
         n, run, last = 0, 0, ""
+        calls = [c for c in calls if c is None or c.name != TODO_TOOL_NAME]  # an update never splits a run
         for k in [*map(kind, calls), ""]:
             if k and k == last:
                 run += 1
@@ -1850,6 +2189,83 @@ class Agent:
             n += run if run >= 2 else 0
             run, last = (1 if k else 0), k
         return n
+
+    # ------------------------------------------------------------ ordered steps (the Steps tool)
+
+    def _steps_in(self, call: ToolCall | None) -> int:
+        """How many steps `call` runs: 0 unless it is a Steps call this agent has, with a list it can run."""
+        if call is None or call.name != STEPS_TOOL_NAME or STEPS_TOOL_NAME not in self.tools:
+            return 0
+        steps, problem = parse_steps(call.arguments)
+        return 0 if problem else len(steps)
+
+    def _count_result(self, call: ToolCall | None, status: str, text: str) -> None:
+        """A call's outcome for the batch's box: a Steps call that ran counted its steps itself (_run_steps); one
+        that did not (skipped after a denial, stopped) counts as that many steps with its outcome."""
+        if call is not None and (call.id in self._steps_run or call.name == TODO_TOOL_NAME):
+            return
+        for _ in range(max(1, self._steps_in(call))):
+            self._batch_result(status, text)
+
+    def _run_steps(self, call: ToolCall) -> tuple[str, str]:
+        """Run a Steps call: its steps one after the other, each as an ordinary call through _execute (scope,
+        questions, sandbox, protected-change scan: nothing is approved by being a step), stopping at the first
+        that fails (step_failure). One result for the model, with a section per step. A list with an Agent or
+        Steps call in it is refused before anything runs: sub-agents run side by side and ask in between each
+        other, and their reports neither succeed nor fail, so they do not fit a chain that stops at the first
+        failure; a Steps inside Steps would only nest what is already a flat list. May raise KeyboardInterrupt,
+        leaving what the steps so far amounted to for _interrupted_call."""
+        steps, problem = parse_steps(call.arguments)
+        if problem:
+            problem = plain_text(problem)  # escaped with the rest of the result, like any call's (_with_instructions)
+            self.ui.set_status(IDLE)
+            self.ui.tool(f"Steps ({problem})")
+            self.ui.warn("  Steps refused; none of its steps was run.")
+            return "error", f"Steps refused: {problem}. None of the steps was run."
+        self._steps_run.add(call.id)
+        total, parts, failed, denied = len(steps), [], None, False
+        for n, (name, args) in enumerate(steps, 1):
+            head = f"step {n}/{total} {escape_shh_tags(plain_text(name))}"
+            if failed is not None:
+                text = f"{STEP_NOT_RUN} {failed[0]} failed ({failed[1]})"
+                self._batch_result("skipped", text)
+                parts.append(f"## {head}: skipped\n{text}")
+                continue
+            step = ToolCall(name, args, f"{call.id}.{n}")
+            self.ui.set_status(IDLE)
+            self._step_prefix = f"{n}/{total} "
+            try:
+                refusal = self._refusal(name) or ("" if name in self.tools else
+                                                  f"unknown tool {name!r}; available: {', '.join(self.tools)}")
+                self._tool_line(step)
+                if refusal:
+                    self.ui.warn(f"  {refusal}")
+                    status, text = "error", refusal
+                else:
+                    status, text = self._execute(step)
+            except KeyboardInterrupt:
+                status, text = self._interrupted_call(step.id)
+                parts.append(f"## {head}: {status}\n{self._with_warning(step.id, escape_shh_tags(text))}")
+                parts += [f"## step {k}/{total}: not run: the user interrupted" for k in range(n + 1, total + 1)]
+                self._committed([step.id])
+                self._agent_results[call.id] = ("error", "\n\n".join(parts))
+                raise
+            finally:
+                self._step_prefix = ""
+            why = self._denial_phrase() if status == "denied" else step_failure(name, status, text)
+            if why:
+                failed, denied = (n, why), denied or status == "denied"
+                status = "error" if status == "ok" else status
+            self._batch_result(status, text)
+            text = self._with_warning(step.id, self._with_instructions(step, status, text))
+            self._committed([step.id])
+            parts.append(f"## {head}: {status}\n{text}")
+        overall = "denied" if denied else "error" if failed is not None else "ok"
+        return overall, "\n\n".join(parts)
+
+    def _tool_line(self, call: ToolCall) -> None:
+        """A call's own line; a step's starts with its number ("2/3")."""
+        self.ui.tool(self._step_prefix + summarize_call(call))
 
     def _batch_result(self, status: str, text: str) -> None:
         if self._box is not None:
@@ -1865,6 +2281,8 @@ class Agent:
             return
         run = []
         for c in calls[i:]:
+            if c is not None and c.name == TODO_TOOL_NAME:
+                continue  # instant and independent of the rest: it never splits a run
             if c is None or not c.id or not self._is_safe(c):
                 break
             run.append(c)
@@ -2178,6 +2596,12 @@ class Agent:
                     self.ui.line(row, "red")
 
 
+def rate_limited_text(e: ProviderRefusal) -> str:
+    """'rate limited by the provider (HTTP 429), still after 6 attempts'."""
+    tries = f", still after {e.attempts} attempts" if e.attempts > 1 else ""
+    return f"rate limited by the provider (HTTP {e.status}){tries}"
+
+
 def max_tokens_problem(max_tokens: int | None, limit: int | None, model: str) -> str:
     """Why a (valid) `max_tokens` cannot be sent to `model`, whose backend accepts at most `limit` ("" if it
     can). The backend would refuse it with a SamplingError; this catches it before anything is started."""
@@ -2401,6 +2825,70 @@ def _native_agent_call(c: dict) -> ToolCall | None:
     except (ValueError, RecursionError):
         return None
     return ToolCall(AGENT_TOOL_NAME, args, c["id"]) if isinstance(args, dict) else None
+
+
+@dataclass
+class _Dropped:
+    """A sub-agent's reply broke off half way (_stream_one_reply); _stream_retrying sends it again."""
+    error: TransportError
+
+
+_BASH_EXIT_RE = re.compile(r"exit code: (-?\d+)")
+
+
+def parse_steps(args: Any) -> tuple[list[tuple[str, dict]], str]:
+    """The (tool, arguments) of each step of a Steps call, or ([], why it cannot run). Lenient about the shape a
+    model may send (the list as a JSON string, "name" for "tool", the arguments as a JSON string or spread into the
+    step itself), strict about what may be a step; every step is still checked like any call when it runs."""
+    raw = args.get("steps") if isinstance(args, dict) else None
+    if isinstance(raw, str):
+        try:
+            raw = jsondepth.loads(raw)
+        except (ValueError, RecursionError):
+            return [], "steps is not valid JSON"
+    if not isinstance(raw, list) or not raw:
+        return [], 'steps must be a non-empty list of {"tool": ..., "arguments": {...}} objects'
+    if len(raw) > MAX_STEPS:
+        return [], f"at most {MAX_STEPS} steps in one Steps call"
+    out: list[tuple[str, dict]] = []
+    for n, item in enumerate(raw, 1):
+        name = item.get("tool", item.get("name")) if isinstance(item, dict) else None
+        if not isinstance(name, str) or not name:
+            return [], f"step {n} has no tool name"
+        a = item.get("arguments", item.get("args"))
+        if isinstance(a, str):
+            try:
+                a = jsondepth.loads(a)
+            except (ValueError, RecursionError):
+                return [], f"step {n}: arguments are not valid JSON"
+        if a is None:
+            a = {k: v for k, v in item.items() if k not in ("tool", "name")}
+        if not isinstance(a, dict):
+            return [], f"step {n}: arguments must be an object"
+        if name == AGENT_TOOL_NAME:
+            return [], "Agent calls cannot be steps: sub-agents run side by side, so start them in a call of their own"
+        if name == STEPS_TOOL_NAME:
+            return [], "a Steps call cannot be a step: put every step in one list"
+        if name == TODO_TOOL_NAME:
+            return [], "TodoWrite cannot be a step: send it in the same reply, beside the Steps call"
+        out.append((name, a))
+    return out, ""
+
+
+def step_failure(name: str, status: str, text: str) -> str:
+    """Why a step's result counts as a failure ("" when it does not). Anything but "ok" fails; so does a Bash
+    command that exited with a non-zero code or timed out, although for a call on its own that is an ordinary
+    result the model reads."""
+    if status != "ok":
+        head = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")[:120]
+        return f"{name or 'the call'} {status}" + (f": {head}" if head else "")
+    if name == "Bash" and isinstance(text, str):
+        m = _BASH_EXIT_RE.match(text)
+        if m and int(m.group(1)) != 0:
+            return f"Bash exited with code {m.group(1)}"
+        if text.startswith("Command timed out"):
+            return "Bash timed out"
+    return ""
 
 
 def _status_text(status: str, text: str) -> str:

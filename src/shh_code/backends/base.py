@@ -23,7 +23,7 @@ from typing import Literal
 # strings so a backend never needs to know how, or whether, they are shown.
 MODELS = "models"          # fetching the list of models (startup)
 ATTEST = "attest"          # attesting the enclave; detail names the sub-step
-REATTEST = "reattest"      # attesting again because the previous session was dropped after a failure
+REATTEST = "reattest"      # attesting again: the session is 30 min old, failed, or its connection broke
 SEND = "send"              # sending the encrypted request
 WAIT = "wait"              # request sent, nothing received yet
 THINK = "think"            # reasoning chunks arriving; count = characters so far
@@ -60,22 +60,44 @@ class VerificationError(Exception):
     what: str  # set (only) when what failed was not a reply, e.g. a sub-agent's conversation summary
 
 
+class BackendError(Exception):
+    """Transport or API error that is not a verification failure (HTTP 4xx/5xx, timeouts)."""
+
+
+class TransportError(BackendError):
+    """The request did not get through, for reasons that say nothing about the enclave: the network broke, a
+    timeout passed before the reply's headers came, or the provider's front end answered 502/503/504 without
+    EHBP sealing (busy, restarting). Nothing of a reply is ever used, so trust is not in question, and the
+    request can be sent again: the backend retries it (TinfoilBackend.chat_stream) as long as nothing of the
+    reply was handed out yet, and a sub-agent retries a reply that broke off half way (Agent._stream_reply).
+    str() is plain words for the user; `detail` names the host and the low-level error, for --verbose.
+
+    Never a VerificationError: a reply that HAS EHBP framing and fails to decrypt or authenticate, a TLS key
+    other than the attested one, or a failed attestation are verification failures and stop the run."""
+
+    def __init__(self, message: str, *, detail: str = "", status: int | None = None,
+                 retry_after: float | None = None, attempts: int = 1) -> None:
+        self.detail = detail
+        self.status = status  # the HTTP status, when the front end answered one
+        self.retry_after = retry_after  # seconds from a Retry-After header, already capped (retry_after_seconds)
+        self.attempts = attempts  # how many times the request was sent before this was raised
+        super().__init__(message)
+
+
 # What a reply cut off by the network is called (ConnectionDropped): the plain words the user sees for it
 CONNECTION_DROPPED = "the connection to the enclave dropped mid-reply"
 
 
-class ConnectionDropped(VerificationError):
-    """The connection broke off while a reply was arriving (a network drop, a proxy cutting it). Still fatal for
-    the request and the attested session, like any reply that cannot be verified to its end, but worded as the
-    network problem it is. str() is CONNECTION_DROPPED; `detail` names the host and the error, for --verbose."""
+class ConnectionDropped(TransportError):
+    """The connection broke off while a reply was arriving (a network drop, a proxy cutting it). What arrived is
+    discarded, never used, and the request can be sent again; the backend takes the session out of use first,
+    so the resend attests the enclave again ("re-attesting <model> after the connection dropped mid-reply").
+    A pooled connection found dead before the request can have reached the enclave is not this: it is replaced
+    on the same session (TinfoilBackend._send_fresh). str() is CONNECTION_DROPPED; `detail` names the host and the
+    error, for --verbose."""
 
     def __init__(self, detail: str = "") -> None:
-        self.detail = detail
-        super().__init__(CONNECTION_DROPPED)
-
-
-class BackendError(Exception):
-    """Transport or API error that is not a verification failure (HTTP 4xx/5xx, timeouts)."""
+        super().__init__(CONNECTION_DROPPED, detail=detail)
 
 
 # the kinds of ProviderRefusal
@@ -100,7 +122,21 @@ class ProviderRefusal(BackendError):
         super().__init__(detail or f"HTTP {status} ({how})" + (f": {body}" if body else ""))
 
 
-RETRY_AFTER_CAP = 30.0  # seconds: a longer Retry-After is waited out only this long
+RETRY_AFTER_CAP = 60.0  # seconds: a longer Retry-After is waited out only this long
+# Waits before a request that failed for a retryable reason (a 429, TransportError) is sent again, each one
+# jittered (jittered()), so a request goes out at most len(RETRY_DELAYS) + 1 times. A Retry-After header, when
+# the answer had a usable one, lengthens the wait if it asks for more (never shortens it; tinfoil.retry_delay).
+RETRY_DELAYS = (1.0, 2.0, 4.0, 8.0, 16.0)
+MAX_ATTEMPTS = len(RETRY_DELAYS) + 1  # sends of one reply at most, backend and agent retries together
+RETRY_JITTER = 0.2  # each wait is drawn from +-20% around its RETRY_DELAYS figure
+
+
+def jittered(delay: float) -> float:
+    """A retry wait spread by +-RETRY_JITTER, so sub-agents that hit the same busy front end do not all come
+    back at the same moment."""
+    import random
+
+    return delay * random.uniform(1 - RETRY_JITTER, 1 + RETRY_JITTER)  # noqa: S311 - a wait, not a secret
 
 
 def retry_after_seconds(value: str | None, now: float | None = None) -> float | None:
@@ -261,6 +297,54 @@ class Backend(ABC):
     @last_usage.setter
     def last_usage(self, value: dict | None) -> None:
         self._thread_state().usage = value
+
+    @property
+    def last_finish_reason(self) -> str | None:
+        """finish_reason of this thread's last verified response ("stop", "tool_calls", "length", ...), or None
+        when the backend does not say. "length" means the reply hit max_tokens (Agent._stream_reply)."""
+        return getattr(self._thread_state(), "finish_reason", None)
+
+    @last_finish_reason.setter
+    def last_finish_reason(self, value: str | None) -> None:
+        self._thread_state().finish_reason = value
+
+    def bind_thread_retry(self, callback: Callable[[BackendError, float, int], None] | None) -> None:
+        """Call `callback(error, delay, attempt)` on this thread each time a request is about to be sent again
+        after a retryable error (a 429, a busy front end, a network blip); None undoes it. Sub-agents use it to
+        slow their batch down after a 429."""
+        self._thread_state().on_retry = callback
+
+    def share_attempts(self, failed: int) -> None:
+        """Tell this thread's next chat_stream that `failed` sends of the same reply have already failed (a
+        reply that broke off half way and is being sent again, Agent._stream_retrying): it then counts on from
+        there, so the backend and the agent share one budget of MAX_ATTEMPTS sends between them, and the
+        "attempt N of M" and "gave up after N attempts" figures are totals. Read (and reset) when that
+        chat_stream starts."""
+        self._thread_state().prior_failures = max(0, failed)
+
+    def _take_prior_failures(self) -> int:
+        tls = self._thread_state()
+        n = getattr(tls, "prior_failures", 0)
+        tls.prior_failures = 0
+        return n
+
+    @property
+    def failed_sends(self) -> int:
+        """How many sends of this thread's last chat_stream failed before it got through, counting those
+        passed in with share_attempts (0 when the first send got through)."""
+        return getattr(self._thread_state(), "failed_sends", 0)
+
+    @failed_sends.setter
+    def failed_sends(self, value: int) -> None:
+        self._thread_state().failed_sends = value
+
+    def _notify_retry(self, error: BackendError, delay: float, attempt: int) -> None:
+        cb = getattr(self._thread_state(), "on_retry", None)
+        if cb is not None:
+            try:
+                cb(error, delay, attempt)
+            except Exception:  # noqa: BLE001 - a display hook must never affect the request
+                pass
 
     @property
     def _last(self) -> ResponseVerification | None:

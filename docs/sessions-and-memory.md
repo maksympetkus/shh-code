@@ -95,6 +95,7 @@ Nothing is written under your home or XDG directories (on macOS the system itsel
 - **Nothing written by shh-code.** On top of what incognito already leaves out (sessions, settings, the cache secret, the release floors it reads but never writes, moving old directories), voice is refused (`shh-code voice --sealed` is a usage error and `/voice` is refused), so no speech model is downloaded.
 - **No memory reads.** Saved memories are not loaded or offered to the model, and `/memory` and `#` are refused.
 - **No other traffic.** `shh-code prices --check --sealed` is refused (it asks api.tinfoil.sh), voice downloads and web calls cannot happen, and shh-code has no update check.
+- **No commands of your own.** `! COMMAND` is refused, since a command you run yourself is not sandboxed and could reach the network or write to disk; the system prompt does not mention it either.
 - The banner's header says `sealed`, its rows say what is off, and the status line shows `sealed` right after the phase and the current todo, ahead of the token counts.
 
 The other REPL commands keep working: `/model` and `/effort` change things for the run only, `/attest` and `/model` attest through the same hosts as startup, `/mode` switches without opening memory, and `/add-dir` widens the file tools for the run. `/init` asks the model to write AGENTS.md, which goes through the Write tool and its question like any other edit; the model's own file edits in the project are the point of the program and are not affected by `--sealed`.

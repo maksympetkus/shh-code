@@ -10,6 +10,7 @@ policy block from a host the proxy could not reach.
 """
 from __future__ import annotations
 
+import re
 import socket
 
 import httpx
@@ -55,4 +56,23 @@ def unreachable(host: str, e: BaseException) -> str:
         return f"{host}: its TLS certificate did not verify (something may be intercepting the connection)"
     if isinstance(e, (httpx.ReadError, httpx.RemoteProtocolError)):
         return f"{host} broke off the connection"
-    return f"couldn't reach {host}: {reason(e)}"
+    return f"couldn't reach {host}: {reason(e)}{allow_hint(host, e)}"
+
+
+def allow_hint(host: str, e: BaseException) -> str:
+    """For a proxy that refused the tunnel with 403 (an sbx sandbox's policy), what to allow: "; in an sbx
+    sandbox, allow it on the host with `sbx policy allow network <host>` (docs/network.md lists every host)".
+    Nothing is retried or let through because of it; the request has failed either way."""
+    cur: BaseException | None = e
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, httpx.ProxyError) and str(cur).lstrip().startswith("403"):
+            # the bare host, also from a label such as "AMD KDS (kdsintf.amd.com)"
+            m = re.search(r"([a-z0-9-]+(?:\.[a-z0-9-]+)+)\)?$", host.lower())
+            if m is None:
+                return ""
+            return (f"; in an sbx sandbox, allow it on the host with `sbx policy allow network {m.group(1)}` "
+                    "(docs/network.md lists every host shh-code needs)")
+        cur = cur.__cause__ or cur.__context__
+    return ""

@@ -23,6 +23,7 @@ Multi-line messages (read_message):
 """
 from __future__ import annotations
 
+import os
 import re
 import select
 import sys
@@ -59,13 +60,41 @@ def rl_safe(prompt: str, kind: str | None = None) -> str:
 
 def prompt_input(prompt: str = "") -> str:
     """input() with a readline-safe prompt; the default input function for every interactive question.
-    Text queued with set_prefill() is put on the line first, ready to edit. While a turn is being watched
-    for Esc (escwatch.py), the watcher lets go of the terminal for the length of the question."""
+    A question reads only what is typed after it appears: keys already waiting on the terminal are taken off
+    first (during a turn the Esc watcher keeps them as type-ahead, see escwatch.EscWatcher.drain; otherwise
+    they are discarded), and the type-ahead queued with set_prefill() is left for the main prompt
+    (main_input). While a turn is being watched for Esc, the watcher lets go of the terminal for the length
+    of the question."""
+    from . import escwatch
+
+    with escwatch.paused():
+        discard_pending()
+        return input(rl_safe(prompt))
+
+
+def main_input(prompt: str = "") -> str:
+    """The REPL's main prompt on readline: like prompt_input, but the line starts with the text queued with
+    set_prefill() (what was typed during the turn), and keys already waiting are kept: they are the rest of
+    a paste, or the user typing ahead into this very prompt."""
     from . import escwatch
 
     with escwatch.paused():
         _arm_prefill()
         return input(rl_safe(prompt))
+
+
+def discard_pending(stdin=None) -> None:
+    """Throw away input already waiting on a terminal stdin (TCIFLUSH); nothing happens without a terminal."""
+    stdin = stdin or sys.stdin
+    try:
+        fd = stdin.fileno()
+        if not os.isatty(fd):
+            return
+        import termios
+
+        termios.tcflush(fd, termios.TCIFLUSH)
+    except Exception:  # noqa: BLE001 - no terminal, no termios, a closed stream: nothing to discard
+        pass
 
 
 _prefill = ""
@@ -81,6 +110,11 @@ def use_external_prefill(on: bool) -> None:
     global _external_prefill, _prefill
     _external_prefill = on
     _prefill = ""
+
+
+def prefill_is_external() -> bool:
+    """Whether the type-ahead goes to the prompt_toolkit prompt (which takes newlines) rather than readline."""
+    return _external_prefill
 
 
 def take_prefill() -> str:

@@ -51,6 +51,7 @@ from typing import TextIO
 from .activity import LOCK, LOCK_ASCII, WEB, Activity, activity_for, cells, cut, dim, fold_ascii, render, web_label
 from .backends.base import AGENTS, ATTEST, IDLE, MODELS, REATTEST, SEND, THINK, TOOL, VERIFY, WAIT, WRITE
 from .timing import fmt_elapsed
+from .usage import approx_tokens
 
 # A segment appended to the label while the line shows ("context 12.3K of 128K (10%)"): a callable returning
 # its text, or (text, colour name or None), or a list of variants, widest first, each a list of such
@@ -79,7 +80,7 @@ TICK = 0.1
 LABELS = {
     MODELS: "Fetching the model list",
     ATTEST: "Attesting enclave",
-    REATTEST: "Re-attesting enclave after a failure",
+    REATTEST: "Re-attesting enclave",
     SEND: "Sending encrypted request",
     WAIT: "Waiting for response",
     THINK: "Thinking",
@@ -133,7 +134,7 @@ def meter(rms: float) -> str:
 
 
 def _size(chars: int) -> str:
-    return f"{chars / 1000:.1f}k chars" if chars >= 1000 else f"{chars} chars"
+    return approx_tokens(chars)
 
 
 def _utf8(stream) -> bool:

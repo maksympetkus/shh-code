@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from shh_code import sandbox
+from shh_code.escwatch import PROMPT_GRACE
 
 pexpect = pytest.importorskip("pexpect")
 pyte = pytest.importorskip("pyte")
@@ -164,6 +165,7 @@ class Term:
         """A question with `needle` is on screen for the (before+1)th time and complete up to its final ':'."""
         self.wait(lambda s: s.count(needle) > before and self.rows()[-1].rstrip().endswith(":"), 20,
                   f"question {needle!r}")
+        time.sleep(PROMPT_GRACE + 0.1)  # a question reads only keys pressed after it was shown (escwatch.py)
 
     def close(self) -> None:
         self.p.close(force=True)
@@ -380,7 +382,7 @@ def s_sessions(root: Root):
 
 
 def s_compaction(root: Root):
-    (root.proj / "big.txt").write_text("".join(f"line {i:05d} lorem ipsum dolor sit amet consectetur adipiscing\n"
+    (root.proj / "bulk.txt").write_text("".join(f"line {i:05d} lorem ipsum dolor sit amet consectetur adipiscing\n"
                                                for i in range(1500)))
     t = root.tty().start()
     try:
@@ -389,7 +391,7 @@ def s_compaction(root: Root):
         t.say("/compact")
         check(t.text().count("Compacted 3 messages (") == 1, "/compact prints its note once", t.text())
         t.say("/clear")
-        t.say(calls(("Read", {"path": "big.txt"}), ("Read", {"path": "big.txt", "offset": 726})))
+        t.say(calls(("Read", {"path": "bulk.txt"}), ("Read", {"path": "bulk.txt", "offset": 726})))
         check(t.has("Auto-compaction skipped (the conversation is too short"), "too short at first", t.text())
         n = t.text().count("Compacted ")
         t.say("next question")
@@ -568,6 +570,39 @@ def s_esc_during_tool(root: Root):
         t.close()
 
 
+def s_typing_while_busy(root: Root):
+    """Enter during a turn queues; the queued message reaches the model between tool rounds; a "y" typed ahead
+    of an approval, or just as it appears, approves nothing."""
+    t = root.tty("--allow-bash").start()
+    try:
+        t.send(calls(("Bash", {"command": "sleep 3"})) + "\r")
+        t.wait("● Bash(command='sleep 3')")
+        t.settle(0.3)
+        t.send("please also zebra\r")
+        t.wait("queued · 1: please also zebra", timeout=5)
+        t.wait("SAW-QUEUED-ZEBRA", timeout=15)  # the model got it after the round, in the same turn
+        t.prompt()
+        check(t.has("[Sent while you were working]"), "the delivered message is shown as the user's", t.text())
+
+        pwned = root.proj / "pwned.txt"
+        t.send(calls(("Bash", {"command": "sleep 2"}), ("Write", {"path": "pwned.txt", "content": "x\n"})) + "\r")
+        t.wait("▸ Bash(command='sleep 2')")  # in a batch box
+        t.settle(0.3)
+        t.send("y\r")  # typed ahead, before the question exists: queued, never an answer
+        t.wait(lambda s: "[a]lways for Write" in s and t.rows()[-1].rstrip().endswith(":"), 20, "the question")
+        t.send("y\r")  # pressed the instant it appeared: too soon to be a reply
+        t.settle(PROMPT_GRACE + 0.4)
+        check(not pwned.exists(), "a typed-ahead y did not approve the Write", t.text())
+        t.send("n\r")  # the real answer
+        t.wait("1 queued message not sent; it is on the prompt to edit or send.")
+        check(not pwned.exists() and t.has("Stopped: you denied Write"), "the deliberate answer counts", t.text())
+        # the queued "y" and the one pressed too soon wait on the prompt, unsent
+        t.wait(lambda s: t.rows()[-2:] == ["› y", "… y"], 10, "the unsent text on the prompt")
+        check("SAW-QUEUED" not in t.text().split("pwned.txt", 1)[1], "nothing queued was sent", t.text())
+    finally:
+        t.close()
+
+
 def s_prices(root: Root):
     code, out = root.run("prices")
     check(code == 0 and "glm-5-3: input 1.8" in out and "$0.05 per search" in out, "prices offline", out)
@@ -653,6 +688,7 @@ SCENARIOS = {
     "voice (stub engines)": s_voice,
     "startup logo": s_logo,
     "Esc during a tool": s_esc_during_tool,
+    "typing while the agent works": s_typing_while_busy,
     "prices": s_prices,
     "/ menu, type-ahead, paste": s_menu_typeahead_paste,
     "402/401/429": s_refusals,

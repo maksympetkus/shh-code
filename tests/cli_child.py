@@ -19,7 +19,7 @@ Keys (all optional):
 
 The fake backend's replies depend on the last user message: "slow" streams for 20 s, "big" answers with 400 KB,
 "runbash" asks to run Bash (`sleep 30`), "subagent" starts an explore sub-agent whose own reply is slow, anything
-else is answered with QUICK-<last word>. "CALLS:" followed by a JSON list of [name, arguments] pairs anywhere in
+else is answered with QUICK-<last word>, and a message typed during a turn (msgqueue.py) with SAW-QUEUED-<last word>. "CALLS:" followed by a JSON list of [name, arguments] pairs anywhere in
 the last user message asks for those tool calls in one reply; "REFUSE:402" (401, 429) is refused by the provider. A key file in the source checkout is never used.
 """
 import json
@@ -106,7 +106,9 @@ class Fake(Backend):
         if "REFUSE:" in last and "CALLS:" not in last:
             status = int(last.split("REFUSE:", 1)[1][:3])
             raise ProviderRefusal(classify_refusal(status) or "", status, "", ehbp_authenticated=True)
-        if "<tool_result" in last:
+        if "[Sent while you were working" in last:  # messages typed during the turn (msgqueue.py)
+            chunks = ["SAW-QUEUED-" + last.split()[-1].upper()]
+        elif "<tool_result" in last:
             chunks = ["AFTER-TOOL"]
         elif "CALLS:" in last:
             calls, _ = json.JSONDecoder().raw_decode(last.split("CALLS:", 1)[1])

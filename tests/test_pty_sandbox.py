@@ -9,6 +9,7 @@ import time
 
 import pytest
 
+from shh_code.escwatch import PROMPT_GRACE
 from test_pty_esc import SCRIPT as ESC_SCRIPT
 
 SCRIPT = ESC_SCRIPT.replace(
@@ -73,7 +74,10 @@ def asked(s, times=1):
     """The permission question is on screen `times` times and the last one is whole, up to its final ': '. Its
     first words are not enough: keys sent before the rest has arrived can reach the Esc watcher, not the
     question."""
-    return s.count("Run it unsandboxed?") == times and s.rstrip().endswith("[y]es / [n]o:")
+    shown = s.count("Run it unsandboxed?") == times and s.rstrip().endswith("[y]es / [n]o:")
+    if shown:  # a question reads only keys pressed after it was shown (escwatch.PROMPT_GRACE)
+        time.sleep(PROMPT_GRACE + 0.1)
+    return shown
 
 
 def test_unsandboxed_question_yes_then_asked_again_and_no(term):

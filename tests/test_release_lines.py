@@ -287,6 +287,8 @@ def line_svc(doc, releases, *, flagged=None):
         asked.append(repo)
         return provenance.Release(flagged, None, "api.github.com")
     svc.latest_release = latest_release
+    # a plain line's latest comes from its release list (GitHub only), through whatever latest_line_release is set
+    svc.plain_line_release = lambda repo, like, _http: svc.latest_line_release(repo, like, _http)
     svc.latest_line_release = lambda repo, like, _http: provenance.latest_line_release(repo, like, http)
     svc.line_releases = lambda repo, latest, _http: provenance.line_releases(repo, latest, http)
     svc.flag_asked = asked
@@ -311,7 +313,8 @@ def test_plain_enclave_is_judged_by_the_plain_line_when_the_flag_names_a_variant
     doc, nonce = deepseek("v0.0.4")
     svc = line_svc(doc, [entry("v0.0.10+b200", age=20 * DAY)] + REAL[12:], flagged="v0.0.10+b200")
     v = tfa.verify_document(doc, nonce, "h.example", PLAIN, svc)
-    assert "v0.0.4 is the latest release" in latest_check(v).detail and svc.flag_asked == [REPO]
+    # since 2026-11-28 the flag is not asked for a plain line either: the plain line's list decides
+    assert "v0.0.4 is the latest release" in latest_check(v).detail and svc.flag_asked == []
     assert releasefloor.floor(REPO) == "v0.0.4" and releasefloor.floor(REPO, "b200") is None
 
 
@@ -423,6 +426,10 @@ def test_an_unparsable_latest_tag_is_refused_not_replaced_by_the_list(flagged):
     doc, nonce = deepseek("v0.0.4")
     svc = line_svc(doc, [entry("v0.0.4", age=DAY)], flagged=flagged)
     asked = []
+
+    def unavailable(*a):  # the flag is asked only when GitHub could not answer the line's list
+        raise provenance.GitHubUnavailable("rate-limited")
+    svc.plain_line_release = unavailable
     svc.latest_line_release = lambda *a: asked.append(a)  # must never be reached
     with pytest.raises(tfa.AttestationFailed, match="unrecognised release tag format"):
         tfa.verify_document(doc, nonce, "h.example", PLAIN, svc)

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 from .batchbox import BatchBox, bar, start_line
 from .lineinput import prompt_input
+from .prompt import strip_context
 from .recorder import INTERRUPTED, format_audit
 from .sessions import (
     CHAT_PROJECT,
@@ -325,22 +326,7 @@ def _clip(text: str, lines: int = SHOW_TOOL_LINES) -> str:
     return "\n".join(rows)
 
 
-_CONTEXT_TAG_RE = re.compile(r"<(/?)context>")
 _RESULT_RE = re.compile(r'<tool_result name="([^"]*)" id="[^"]*" status="([^"]*)">\n?(.*?)\n?</tool_result>', re.DOTALL)
-
-
-def strip_context(text: str) -> str:
-    """The user's own words: the first prompt without the <context>...</context> block the agent puts in
-    front of it (the date, project instructions, whatever else). Nested context tags inside the block are
-    matched up; text without a leading block comes back unchanged."""
-    if not text.startswith("<context>"):
-        return text
-    depth = 0
-    for m in _CONTEXT_TAG_RE.finditer(text):
-        depth += -1 if m.group(1) else 1
-        if depth == 0:
-            return text[m.end():].lstrip("\n")
-    return text
 
 
 def _args_text(args) -> str:

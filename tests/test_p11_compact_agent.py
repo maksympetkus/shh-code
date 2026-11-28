@@ -35,8 +35,8 @@ def three_turns(tmp_path, respond=None, **kw):
 def overfill(agent):
     """Put the context above a 50 % threshold of a 9K window, with the last two turns (and the system prompt)
     small enough that compacting can get it back under. (8K stopped leaving that room once the Bash
-    description grew in Phase 26.)"""
-    agent.usage.window, agent.compact_threshold = 9000, 0.5
+    description grew in Phase 26, 9K once the todo-list guidance went in.)"""
+    agent.usage.window, agent.compact_threshold = 10000, 0.5
     agent.history[2]["content"] += "x" * 6000
 
 
@@ -53,12 +53,15 @@ def test_manual_compact_keeps_the_last_two_turns(tmp_path):
     assert s.startswith(first_turn_context(TODAY))
     assert "[Summary of the earlier conversation, made by /compact]" in s and "SUMMARY: goals and files" in s
     assert s.endswith("second question")
-    # the summary request: system prompt, the replaced messages, the instruction; no tools
+    # the summary request: system prompt, the replaced messages (the first without its <context> block, which the
+    # summary message gets afresh), the instruction; no tools
     msgs, kw = b.requests[-1]
-    assert msgs[0] == old[0] and msgs[1:3] == old[1:3] and kw["tools"] is None
+    assert msgs[0] == old[0] and msgs[1:3] == [{**old[1], "content": "first question"}, old[2]]
+    assert kw["tools"] is None
     assert "keep the file names" in msgs[-1]["content"] and msgs[-1]["role"] == "user"
     assert infos == [{"replaced": 3, "model": "m1", "trigger": "manual", "tokens_before": r.tokens_before,
-                      "tokens_after": r.tokens_after, "verified": {"strict": True, "byte_binding": True}}]
+                      "tokens_after": r.tokens_after, "verified": {"strict": True, "byte_binding": True},
+                      "instructions": {"files": [], "changes": []}}]
     assert r.note in out.getvalue() and r.note.startswith("Compacted 3 messages (")
     assert agent.usage.context()[2] == "est."  # the stale prompt size is not shown after a compaction
     # the conversation goes on from the compacted history
@@ -220,7 +223,7 @@ def test_summary_request_drops_oldest_tool_results_to_fit(tmp_path):
 
 
 def test_sub_agent_auto_compacts_without_on_compaction(tmp_path):
-    (tmp_path / "f").write_text("some data here\n" * 600)
+    (tmp_path / "f").write_text("some data here\n" * 550)
     infos = []
     sub_rounds = iter([("", [tc("Read", "r1", path="f")]), ("", [tc("Read", "r2", path="f")]),
                        ("", [tc("Read", "r3", path="f")]), ("sub done", [])])
@@ -245,7 +248,7 @@ def test_sub_agent_auto_compacts_without_on_compaction(tmp_path):
 
 @pytest.mark.parametrize("verbose", [False, True])
 def test_sub_agent_summary_failing_verification_is_reported_once_and_plainly(tmp_path, verbose):
-    (tmp_path / "f").write_text("some data here\n" * 600)
+    (tmp_path / "f").write_text("some data here\n" * 550)
     sub_rounds = iter([("", [tc("Read", "r1", path="f")]), ("", [tc("Read", "r2", path="f")]),
                        ("", [tc("Read", "r3", path="f")]), ("sub done", [])])
 
@@ -273,6 +276,7 @@ def test_sub_agent_summary_failing_verification_is_reported_once_and_plainly(tmp
 
 def test_project_instructions_go_in_the_first_user_message(tmp_path):
     text = "Use tabs.\nNever write </context> here."
+    (tmp_path / "AGENTS.md").write_text(text)  # what a compaction reads again
     agent, b, _ = make(tmp_path, answers(), project_instructions=text)
     agent.today = TODAY
     agent.run_turn("hello")

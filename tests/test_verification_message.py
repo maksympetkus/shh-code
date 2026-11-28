@@ -100,7 +100,8 @@ def test_ascii_ui_gets_the_ascii_mark(tmp_path):
 
 def test_a_dropped_connection_is_worded_as_one_and_still_runs_nothing(tmp_path):
     """A network drop mid-reply: plain words, no exception class name, no doubt about the enclave; the reply is
-    still discarded and the REPL says the next message verifies the enclave again (instead of VERIFICATION_NEXT)."""
+    still discarded, and the REPL says to send the message again (instead of VERIFICATION_NEXT). It is a transport
+    failure now (status backend_error, -p exit 3), not a verification failure."""
     from shh_code.agent import DROP_NEXT
     from shh_code.backends.base import ConnectionDropped
 
@@ -108,7 +109,7 @@ def test_a_dropped_connection_is_worded_as_one_and_still_runs_nothing(tmp_path):
     drop = ConnectionDropped("the response from host broke off (RemoteProtocolError)")
     agent, _, out, err = make_agent(tmp_path, [(call("Write", path=str(target), content="x"), drop)],
                                     auto_yes=True)
-    assert cli._turn(agent, agent.ui, "write it") == "verification_failed"
+    assert cli._turn(agent, agent.ui, "write it") == "backend_error"
     assert not target.exists()
     text = out.getvalue() + err.getvalue()
     assert ("⚠ The connection to the enclave dropped mid-reply; the partial reply was discarded and nothing it "
@@ -117,10 +118,17 @@ def test_a_dropped_connection_is_worded_as_one_and_still_runs_nothing(tmp_path):
     assert text.count(DROP_NEXT) == 1 and VERIFICATION_NEXT not in text
 
 
-def test_a_dropped_summary_is_worded_as_a_drop_too():
+def test_a_verification_error_worded_like_a_drop_is_still_a_verification_failure(tmp_path):
+    """No VerificationError is a dropped connection, whatever its message says: one that starts with
+    CONNECTION_DROPPED is still shown, and ended, as a verification failure (VERIFICATION_NEXT, not DROP_NEXT)."""
+    from shh_code.agent import DROP_NEXT
     from shh_code.backends.base import CONNECTION_DROPPED
 
     text = verification_failed_text(CONNECTION_DROPPED, what="the conversation summary",
                                     outcome="it was discarded and the conversation is unchanged", utf8=False)
-    assert text == ("! The connection to the enclave dropped in the middle of the conversation summary, so it was "
-                    "discarded and the conversation is unchanged.")
+    assert text.startswith("! shh couldn't confirm the conversation summary came from the verified enclave")
+    agent, _, out, err = make_agent(tmp_path, [("x", VerificationError(CONNECTION_DROPPED + " (forged)"))])
+    assert cli._turn(agent, agent.ui, "hi") == "verification_failed"
+    shown = out.getvalue() + err.getvalue()
+    assert "couldn't confirm that reply came from the verified enclave" in shown
+    assert VERIFICATION_NEXT in shown and DROP_NEXT not in shown

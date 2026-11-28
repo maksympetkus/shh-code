@@ -324,9 +324,11 @@ def write_tool(args: dict, cwd: Path) -> str:
 
 @scoped
 def edit_tool(args: dict, cwd: Path) -> str:
-    path, text, count = _edit_plan(args, cwd)
+    path, text, count, lines = _edit_plan(args, cwd)
     write_checked(path, text.encode("utf-8"))
-    return f"Edited {path}: replaced {count} occurrence(s)."
+    where = "" if lines is None else (f" at line {lines[0]}" if lines[0] == lines[1] else
+                                      f" at lines {lines[0]}-{lines[1]}")
+    return f"Edited {path}: replaced {count} occurrence(s){where}."
 
 
 def edit_prematch(args: dict, cwd: Path) -> None:
@@ -334,8 +336,9 @@ def edit_prematch(args: dict, cwd: Path) -> None:
     _edit_plan(args, cwd)
 
 
-def _edit_plan(args: dict, cwd: Path) -> tuple[Path, str, int]:
-    """(the file, its text after the edit, the number of occurrences replaced), or the ToolError Edit gives."""
+def _edit_plan(args: dict, cwd: Path) -> tuple[Path, str, int, tuple[int, int] | None]:
+    """(the file, its text after the edit, the number of occurrences replaced, the first and last line the new text
+    occupies when one occurrence was replaced), or the ToolError Edit gives."""
     path = _resolve(args.get("path"), cwd)
     old = _arg(args, "old_string", str)
     new = _arg(args, "new_string", str)
@@ -361,8 +364,10 @@ def _edit_plan(args: dict, cwd: Path) -> tuple[Path, str, int]:
     if count > 1 and not replace_all:
         raise ToolError(f"old_string occurs {count} times in {path}; add surrounding context to make it "
                         "unique, or set replace_all to true")
-    text = text.replace(old, new) if replace_all else text.replace(old, new, 1)
-    return path, text, count if replace_all else 1
+    if replace_all:
+        return path, text.replace(old, new), count, None
+    start = text.count("\n", 0, text.index(old)) + 1
+    return path, text.replace(old, new, 1), 1, (start, start + max(count_lines(new), 1) - 1)
 
 
 # ---------------------------------------------------------------- Bash
@@ -1515,7 +1520,10 @@ AGENT_TOOL = Tool(
     "of this conversation: the prompt must contain everything it needs (paths, names, what to return). "
     "subagent_type 'explore' is read-only (Read, Glob, Grep, LS, FileInfo, Diff, Data, Git and the pure helpers "
     "Calc, DateTime, Encode, RegexTest), for finding and summarising code; 'general' has every tool except Agent "
-    f"{_AGENT_GENERAL_BASH}. Do not use it for a single file read or a lookup you can do with one tool call.",
+    f"{_AGENT_GENERAL_BASH}. Do not use it for a single file read or a lookup you can do with one tool call. "
+    "Running several? Give each its own files or sections, so none repeats another's work, and ask for short "
+    "findings with file:line, not file contents. A failed sub-agent returns what it got done; delegate only the "
+    "rest.",
     [Param("description", "string", "a short label for the task, 3 to 6 words"),
      Param("prompt", "string", "the complete, self-contained task, including what the report should contain"),
      Param("subagent_type", "string", "'explore' (read-only) or 'general' (all tools); default 'general'",
@@ -1526,3 +1534,33 @@ AGENT_TOOL = Tool(
 def agent_tool_without_bash(tool: Tool = AGENT_TOOL) -> Tool:
     """The Agent tool for a session whose agents have no Bash (--sealed without an OS sandbox)."""
     return replace(tool, description=tool.description.replace(_AGENT_GENERAL_BASH, _AGENT_GENERAL_NO_BASH))
+
+
+# ---------------------------------------------------------------- ordered steps
+
+STEPS_TOOL_NAME = "Steps"
+
+
+def _steps_not_direct(args: dict, cwd: Path) -> str:
+    raise ToolError("the Steps tool is run by the agent loop, not as a plain tool")
+
+
+MAX_STEPS = 20  # steps in one Steps call
+
+# Offered when the "steps" setting is on (settings.steps_enabled); agent.py runs it (Agent._run_steps): each step is
+# an ordinary call that goes through the usual checks and questions, one after the other, and the first one that
+# fails stops the rest (agent.step_failure says what fails).
+STEPS_TOOL = Tool(
+    STEPS_TOOL_NAME,
+    "Run several tool calls as ordered steps: one at a time, in the order given, stopping at the first one that "
+    "fails. A step fails when it returns an error, when it is denied, or when a Bash command exits with a "
+    "non-zero code (end a command with `|| true` if its failure should not stop the rest). The steps after a "
+    "failed one are not run, and the result says so for each. Use it when later calls only need the earlier "
+    "ones to succeed, not their output: edit a file and then run its tests; create a directory and then write "
+    "files into it. Every step is checked and asked about exactly as it would be on its own; being a step "
+    "approves nothing. Agent and Steps cannot be steps.",
+    [Param("steps", "array", f"the calls in order (at most {MAX_STEPS}), each an object with \"tool\" (a tool "
+           "name) and \"arguments\" (that tool's arguments)",
+           items={"type": "object", "properties": {"tool": {"type": "string"}, "arguments": {"type": "object"}},
+                  "required": ["tool", "arguments"]})],
+    _steps_not_direct, summary_keys=("steps",))

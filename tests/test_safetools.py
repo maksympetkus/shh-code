@@ -430,9 +430,9 @@ def test_todo_validation_and_render():
              {"content": "write tests", "status": "in_progress", "activeForm": "Writing tests"},
              {"content": "commit", "status": "pending"}]
     ok, out = run_tool("TodoWrite", {"todos": todos}, Path("."), tools)
-    assert ok and "1 done, 1 in progress, 1 pending" in out
+    assert ok and out == "Todo list saved: 1/3 completed; step 2/3 in hand."
     assert tl.render() == "[x] read code\n[>] write tests\n[ ] commit"
-    assert tl.current() == "Writing tests"
+    assert tl.current() == "write tests"  # an old activeForm is ignored
     ok, out = run_tool("TodoWrite", {"todos": json.dumps(todos[:1])}, Path("."), tools)  # JSON string form
     assert ok and tl.current() is None
     bad = [[{"content": "x", "status": "done"}], [{"content": "", "status": "pending"}], ["x"],

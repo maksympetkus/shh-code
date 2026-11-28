@@ -88,7 +88,7 @@ timeout = 120  # pytest-timeout; a hung test fails with a traceback instead of s
 [tool.ruff]
 target-version = "py311"
 line-length = 120  # the code's own width; p99.9 of lines is under 125, so this needs no reflow
-extend-exclude = ["scripts/prompt_eval_old"]  # frozen copy of an old prompt, kept for A/B evals
+extend-exclude = ["scripts/prompt_eval_old", "scripts/compaction_eval_old"]  # frozen copy of an old prompt, kept for A/B evals
 src = ["src", "tests", "scripts"]  # first-party roots for import sorting
 
 [tool.ruff.lint]
@@ -136,12 +136,14 @@ combine-as-imports = true  # keeps "from x import a, b as c" on one line, as the
 "tests/test_web_searxpool.py" = ["F811"]
 "tests/test_web_searx_sticky.py" = ["F811"]
 "tests/test_sealed.py" = ["F811"]
+"tests/test_user_shell.py" = ["F811"]
 "tests/test_instructions_trust.py" = ["F811"]
+"tests/test_compact_reload.py" = ["F811"]
 
 [tool.mypy]
 python_version = "3.11"
 files = ["src/shh_code", "scripts"]
-exclude = ["scripts/prompt_eval_old/"]
+exclude = ["scripts/prompt_eval_old/", "scripts/compaction_eval_old/"]
 warn_unused_ignores = true
 warn_redundant_casts = true
 no_implicit_optional = true

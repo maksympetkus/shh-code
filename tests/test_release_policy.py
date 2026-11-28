@@ -206,7 +206,7 @@ def test_withdrawn_platform_endorsements_are_asked_about_as_the_platform():
     doc, nonce = load("v3_tdx_deepseek")
     plat = next(c["data"] for c in doc["collateral"] if c["id"] == "platform")
     svc = services(doc)
-    svc.latest_platform = lambda http: provenance.Release("platform-v0.1.3", "ee" * 32, GH)
+    svc.latest_platform = lambda http, tag: provenance.Release("platform-v0.1.3", "ee" * 32, GH)
     asked = []
     svc.withdrawn = lambda w: asked.append(w) or True
     verify(doc, nonce, svc, DEEPSEEK)

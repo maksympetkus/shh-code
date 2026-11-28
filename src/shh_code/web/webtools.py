@@ -127,10 +127,16 @@ from ..ui import sanitize
 from . import outbound
 from .htmltext import clean_untrusted
 from .types import (
+    GENERIC,
     NETWORK_POLICY,
+    ORG,
+    PROXY,
+    SBX,
+    SBX_APPROVAL,
     EnclaveSummary,
     EnclaveUnverified,
     FetchedPage,
+    FirewallBlocked,
     NeedsProxyDNS,
     NotConfigured,
     RedirectElsewhere,
@@ -169,6 +175,9 @@ SEES_TINFOIL_SEARCH = "Exa sees the redacted query from Tinfoil's IP"
 SEES_TINFOIL_FETCH = "Exa and the site see the URL from Tinfoil's IP, not yours"
 SEES_LOCAL_FETCH = "the site sees the URL and your IP; your DNS resolver sees the host name and your IP"
 MAX_SITE_REDIRECTS = 5  # redirects to other hosts on one local fetch, each asked separately
+MAX_BLOCKED_RETRIES = 5  # retries of one web call a firewall refused, each the user's own choice
+RETRY, SKIP, SKIP_ALL = "retry", "skip", "skip all"
+_SAFE_HOST = re.compile(r"[a-z0-9_.-]{1,253}|\[[0-9a-f:.]{2,45}\]")
 INCOGNITO_LINE = "incognito: nothing is written on this machine, but this still leaves your device"
 VPN_SEARCH = ("local search sends your queries from this machine's IP address; use a VPN if you don't want the "
               "search provider to see it")
@@ -556,6 +565,16 @@ class WebAccess:
         self.fallback_vpn_shown = False  # tinfoil-then-local: the note went with a local fallback already
         # web.outbound_model "auto": the model the first scrub of this session settled on, tried first from then on
         self.scrub_auto_model: str | None = None
+        # a firewall's refusal (blocked_choice): the tools ("web_search", "web_fetch") whose blocked calls the
+        # user chose to skip all of this turn, and the hosts already shown to the user this turn for sub-agents
+        # and runs without a terminal, which are told once and never asked
+        self.blocked_skip_all: set[str] = set()
+        self.blocked_told: set[str] = set()
+
+    def new_turn(self) -> None:
+        """A new user turn: the blocked-request answers of the last one no longer count."""
+        self.blocked_skip_all = set()
+        self.blocked_told = set()
 
     def next_reader_label(self) -> str:
         with self._lock:
@@ -921,7 +940,7 @@ def run_reader(agent, question: str, content: str) -> str:
     """One tool-less request to the agent's own attested backend: the reader's answer, capped. Raises
     KeyboardInterrupt (Ctrl-C or a stopped batch), VerificationError (the reply failed verification; the
     session is dropped) or WebError (the request failed)."""
-    from ..backends.base import BackendError, ProviderRefusal, VerificationError
+    from ..backends.base import RATE_LIMIT, BackendError, ProviderRefusal, VerificationError
     from ..backends.sampling import SamplingError
     from ..usage import ESTIMATED
 
@@ -955,10 +974,11 @@ def run_reader(agent, question: str, content: str) -> str:
         agent._stop_siblings()
         e.where = "in the web reader"
         raise
-    except ProviderRefusal:  # the turn stops (Agent.run_turn), the model is not told
+    except ProviderRefusal as e:  # the turn stops (Agent.run_turn), the model is not told
         if agent._cancelled():
             raise KeyboardInterrupt from None
-        agent._stop_siblings()
+        if e.kind != RATE_LIMIT:  # still rate limited after the retries: only this agent fails (subagent._work)
+            agent._stop_siblings()
         raise
     except (BackendError, SamplingError) as e:
         if agent._cancelled():
@@ -1066,6 +1086,7 @@ class _Call:
     redirects: list[dict] = field(default_factory=list)  # local fetch: redirects to other hosts, asked again
     www_redirects: list[str] = field(default_factory=list)  # local fetch: www.-only redirects, followed unasked
     proxy_dns: list[dict] = field(default_factory=list)  # local fetch: names only the proxy could resolve, asked
+    blocked: list[dict] = field(default_factory=list)  # refused by a firewall: host, how, the user's choice
     provider: str = ""  # local search: SearXNG, Brave or DuckDuckGo
     instance: str = ""  # local search through a public SearXNG instance: its host
     scrub: dict | None = None  # search: the outbound scrub (mode, categories removed, model); never the originals
@@ -1095,6 +1116,8 @@ class _Call:
             out["www_redirects"] = list(self.www_redirects)
         if self.proxy_dns:
             out["proxy_dns"] = [dict(p) for p in self.proxy_dns]
+        if self.blocked:
+            out["blocked"] = [dict(b) for b in self.blocked]
         if self.error:
             out["error"] = self.error
         return out
@@ -1247,12 +1270,23 @@ def run_web_call(agent, name: str, args: dict) -> tuple[str, str]:
             agent.web_log.append(_scrubbed(rec.entry()))
             return "error", f"refused before anything was sent: {error_kind(e)} ({rec.error})"
         rec.personal = list(outbound.url_findings(url, web.identity))
+    removed: tuple[str, ...] = ()
     try:
         if name == SEARCH_NAME:
             query, removed = _outbound_query(agent, rec, query, route)
-            status, text = _search(agent, rec, query, question, n, removed)
-        else:
-            status, text = _fetch(agent, rec, url, question)
+        for tries in range(MAX_BLOCKED_RETRIES + 1):
+            try:
+                if name == SEARCH_NAME:
+                    status, text = _search(agent, rec, query, question, n, removed)
+                else:
+                    status, text = _fetch(agent, rec, url, question)
+                break
+            except FirewallBlocked as e:
+                # retry runs the whole call again: every question and check, nothing carried over
+                if blocked_choice(agent, rec, e, last=tries == MAX_BLOCKED_RETRIES) != RETRY:
+                    # the firewall's own words were shown on screen (escaped); the audit keeps fixed text only
+                    rec.status, rec.error = "error", blocked_error(e)
+                    return "error", blocked_text(e, rec)
         rec.status = status
         if status == "error":
             rec.error = text
@@ -1487,7 +1521,7 @@ def run_scrub_model(agent, query: str, *, scrub: dict | None = None) -> str:
     model cannot be reached or attested or the request fails, KeyboardInterrupt, ProviderRefusal, and
     VerificationError (the reply failed verification; that session is dropped and the turn stops, as for the
     web reader)."""
-    from ..backends.base import BackendError, ProviderRefusal, VerificationError
+    from ..backends.base import RATE_LIMIT, BackendError, ProviderRefusal, VerificationError
     from ..backends.sampling import SamplingError
     from ..usage import ESTIMATED
 
@@ -1531,10 +1565,11 @@ def run_scrub_model(agent, query: str, *, scrub: dict | None = None) -> str:
         agent._stop_siblings()
         e.where = "in the outbound scrub"
         raise
-    except ProviderRefusal:
+    except ProviderRefusal as e:
         if agent._cancelled():
             raise KeyboardInterrupt from None
-        agent._stop_siblings()
+        if e.kind != RATE_LIMIT:  # as in the web reader above
+            agent._stop_siblings()
         raise
     except (BackendError, SamplingError) as e:
         if agent._cancelled():
@@ -1929,6 +1964,126 @@ def _proxy_dns_question(agent, rec: _Call, url: str, e: NeedsProxyDNS) -> None:
         raise WebDenied(decision.reason, f"{FETCH_NAME} proxy DNS ({shown(host, 120)})")
     if agent._cancelled():
         raise KeyboardInterrupt
+
+
+# ---------------------------------------------------------------- blocked by a firewall
+
+def _blocked_host(e: FirewallBlocked) -> str:
+    """The host we asked for, as it may be shown to the model and put in a command: an ASCII host name or
+    bracketed IP literal, else a neutral stand-in."""
+    host = (e.host or "").lower()
+    return host if _SAFE_HOST.fullmatch(host) else "the host"
+
+
+def blocked_error(e: FirewallBlocked) -> str:
+    """The audit's error text for a call a firewall refused: the kind of block and the host we asked for, never
+    the firewall's (or a site's) own words."""
+    how = e.how if e.how in (SBX, SBX_APPROVAL, ORG, PROXY, GENERIC) else "firewall"
+    return f"blocked ({how}): {_blocked_host(e)}"
+
+
+def allow_command(host: str) -> str:
+    """The command that lets `host` through an sbx sandbox's firewall, run on the user's own machine."""
+    return f"sbx policy allow network {host}"
+
+
+def blocked_lines(e: FirewallBlocked, tool: str) -> list[str]:
+    """What the user is shown about a request a firewall refused: the host, the firewall's own origin and
+    detail when it sent them (escaped), and what to do: the sbx command for an sbx sandbox's own policy (or a
+    proxy that may be one), the organisation for a corporate or system policy, a plain hint for anything else."""
+    host = _blocked_host(e)
+    what = "search" if tool == SEARCH_NAME else "fetch"
+    if e.how == ORG:
+        lines = [f"{tool}: {host} is blocked by your organisation's network policy, so nothing was read."]
+    elif e.how == SBX_APPROVAL:
+        lines = [f"{tool}: the sandbox firewall is holding {host} until it is approved, so nothing was read."]
+    elif e.how == GENERIC:
+        return [f"{tool}: {shown(str(e), 300)}."]  # "couldn't reach <host> (connection reset); if a firewall ..."
+    elif e.how == PROXY:
+        lines = [f"{tool}: a proxy or firewall refused {host} (a network policy, not shh), so nothing was read."]
+    else:
+        lines = [f"{tool}: the sandbox firewall blocked {host} (network policy), so nothing was read."]
+    for label, value in (("origin", e.origin), ("detail", e.detail), ("rule", e.rule)):
+        if value:
+            lines.append(f"  {label}: {shown(value, 200)}")
+    if e.how == ORG:
+        lines.append("  That policy isn't yours to change from here; ask your IT team if you need this site.")
+    elif e.how == SBX_APPROVAL:
+        if e.approval:
+            lines.append(f"  To approve it, run this on the host (outside the sandbox): {e.approval}")
+        lines.append(f"  Or allow it for good: {allow_command(host)}")
+    elif e.how == PROXY:
+        lines.append(f"  In an sbx sandbox, allow it by running this on the host: {allow_command(host)}")
+    else:
+        lines.append(f"  To allow it, run this on the host (outside the sandbox): {allow_command(host)}")
+    if what == "fetch":
+        lines.append("  Then retry, and the fetch is asked about and run again from the start.")
+    else:
+        lines.append("  Then retry, and the search is asked about and run again from the start.")
+    return lines
+
+
+def blocked_choice(agent, rec: _Call, e: FirewallBlocked, *, last: bool = False) -> str:
+    """What to do about a web call a firewall refused: RETRY, SKIP or SKIP_ALL. Only the main agent with a
+    terminal asks (retry after allowing it / skip this one / skip every blocked request this turn); a sub-agent
+    or a run without a terminal never waits: the user is told once per host and turn (a sub-agent's line is
+    labelled and goes to the main screen), and the model gets blocked_text. After "skip all" nothing more is asked
+    this turn about that tool's blocked calls (skipping all blocked fetches still asks about a blocked search, and
+    the other way round). Retry runs the call again from the top, every question and check included."""
+    web = agent.web
+    host = _blocked_host(e)
+    entry: dict[str, Any] = {"host": host, "how": e.how, "choice": None}
+    rec.blocked.append(entry)
+    what = "searches" if rec.tool == SEARCH_NAME else "fetches"
+    lines = blocked_lines(e, rec.tool)
+    skipped = rec.tool in web.blocked_skip_all
+    asks = (getattr(agent, "depth", 0) == 0 and agent.permissions.interactive and not skipped
+            and not last and hasattr(agent.permissions, "choose"))
+    if not asks:
+        entry["choice"] = SKIP_ALL if skipped else "not asked"
+        if host not in web.blocked_told:
+            web.blocked_told.add(host)
+            _tell(agent, "\n  ".join(line for line in lines if not line.lstrip().startswith("Then retry")), wrap=True)
+        return SKIP
+    from ..backends.base import IDLE
+
+    agent.ui.set_status(IDLE)
+    asked = time.monotonic()
+    try:
+        choice = agent.permissions.choose(
+            "\n".join(lines), "Retry?",
+            (("r", RETRY, "[r]etry (after allowing it)"), ("s", SKIP, f"[s]kip this {what[:-2]}"),
+             ("a", SKIP_ALL, f"skip [a]ll blocked {what} this turn")), SKIP)
+    finally:
+        agent.web_asked_secs = getattr(agent, "web_asked_secs", 0.0) + time.monotonic() - asked
+    entry["choice"] = choice
+    web.blocked_told.add(host)
+    if choice == SKIP_ALL:
+        web.blocked_skip_all.add(rec.tool)
+    if choice == RETRY and agent._cancelled():
+        raise KeyboardInterrupt
+    return choice
+
+
+def blocked_text(e: FirewallBlocked, rec: _Call) -> str:
+    """What the model is told about a call a firewall refused: fixed text with the host we asked for and, where
+    it helps, the command for the user. Never the firewall's own words."""
+    host = _blocked_host(e)
+    if e.how == ORG:
+        said = (f"blocked by the user's organisation's network policy ({host}), so nothing was read. Tell the user "
+                "it is blocked by their organisation's policy; it is not something shh or the sandbox can change")
+    elif e.how == GENERIC:
+        said = (f"couldn't reach {host} (the connection was refused or reset), so nothing was read. Tell the user: "
+                "if a firewall blocks it, they can allow it and ask again")
+    else:
+        said = (f"blocked by the network firewall ({host}), so nothing was read. Tell the user they can allow it "
+                f"by running `{allow_command(host)}` on their host (outside the sbx sandbox) and then ask again")
+    asked = rec.blocked[-1]["choice"] if rec.blocked else None
+    if asked in (SKIP, SKIP_ALL):
+        what = "searches" if rec.tool == SEARCH_NAME else "fetches"
+        said += "; the user saw this and chose to skip it" + (f" and other blocked {what} this turn"
+                                                               if asked == SKIP_ALL else "")
+    return f"web request failed: {said}. Do not try to reach it another way."
 
 
 # ---------------------------------------------------------------- audit

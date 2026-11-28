@@ -333,6 +333,32 @@ class Permissions:
                 if answer in ("n", "no", ""):
                     return Decision(False, USER_DENIED)
 
+    def choose(self, detail: str, question: str, options: tuple[tuple[str, str, str], ...], default: str) -> str:
+        """A question with more answers than yes and no (a blocked web request: retry, skip, skip all).
+        `options` are (key, word, label) with the label shown, e.g. ("r", "retry", "[r]etry"); the answer is
+        the chosen word. Without a terminal, at EOF, on Esc or an empty answer it is `default`, never a
+        wait. --yes and "always" never answer it. Raises KeyboardInterrupt on Ctrl-C like ask()."""
+        with self.lock:
+            if not self.interactive:
+                return default
+            if self.before_ask is not None:
+                try:
+                    self.before_ask()
+                except Exception:  # noqa: BLE001 - a speech problem must never decide a question
+                    pass
+            labels = " / ".join(label for _key, _word, label in options)
+            prompt = self._show_detail(detail) + self._encodable(f"{question} {labels}: ")
+            while True:
+                try:
+                    answer = self._answer(prompt)
+                except EOFError:
+                    return default
+                if answer in ("", "n", "no"):  # Esc reads as "n"
+                    return default
+                for key, word, _label in options:
+                    if answer in (key, word):
+                        return word
+
     def ask_path(self, tool: str, verb: str, real: Path, directory: Path, *, asker: str = "") -> Decision:
         """May `tool` `verb` the real path `real`, outside the allowed directories? "always" adds `directory`
         (the file's directory, or the directory itself) to self.scope. --yes and --allow-bash never answer

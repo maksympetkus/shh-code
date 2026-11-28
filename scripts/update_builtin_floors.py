@@ -81,7 +81,7 @@ def services(http: httpx.Client, unlisted: list[tfa.Withdrawn]) -> tfa.Services:
     svc = tfa.Services(http=http, now=time.time,
                        dsse=functools.partial(provenance.sigstore_verify_dsse,
                                               tuf_dir=provenance.ephemeral_trust_dir()))
-    for name in ("latest_release", "line_releases", "latest_line_release", "latest_platform"):
+    for name in ("latest_release", "plain_line_release", "line_releases", "latest_line_release", "latest_platform"):
         setattr(svc, name, _cached(getattr(svc, name)))
 
     def note(w: tfa.Withdrawn) -> bool:

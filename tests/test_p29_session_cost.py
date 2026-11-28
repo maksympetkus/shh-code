@@ -72,11 +72,13 @@ def test_resume_by_id_turn_line_shows_the_whole_session_and_the_turn_alone(env, 
     out = capsys.readouterr().out
     first, second = turn_lines(out)
     t1, t2 = dollars(first, "≈"), dollars(second, "≈")
-    assert t1 < before  # the first turn after the resume: that turn only, not the earlier sum
-    assert dollars(first, "session ") == pytest.approx(before + t1, abs=1e-3)
-    assert dollars(second, "session ") == pytest.approx(before + t1 + t2, abs=1e-3)
+    # the first turn after the resume: that turn only, not the earlier sum (which would be about twice `before`;
+    # the REPL's system prompt is a little longer than -p's, since it mentions "! <command>")
+    assert t1 < 1.5 * before
+    assert dollars(first, "session (incl. resumed) ") == pytest.approx(before + t1, abs=1e-3)
+    assert dollars(second, "session (incl. resumed) ") == pytest.approx(before + t1 + t2, abs=1e-3)
     table = out[out.index("last turn"):]
-    assert re.search(r"^ earlier runs\s+4\.3K\s+163", table, re.M)  # the earlier tokens, without a last turn
+    assert re.search(r"^ earlier runs\s+4\.5K\s+163", table, re.M)  # the earlier tokens, without a last turn (the system prompt sets the 4.5K)
     assert "this session in all (earlier runs $" in table and ", this run $" in table
     assert "comes from the session's saved usage records" in table
     assert saved_usd(f.stem) == pytest.approx(before + t1 + t2, abs=1e-3)
@@ -89,7 +91,7 @@ def test_usage_right_after_a_resume_shows_the_earlier_runs(env, capsys):
     assert env.run("-c", lines=["/usage", "/exit"], interactive=True) == 0
     out = capsys.readouterr().out
     assert "No requests yet." not in out
-    assert "(earlier runs $0.0046, this run nothing yet)" in out
+    assert "(earlier runs $0.0049, this run nothing yet)" in out  # estimated from the prompt length
 
 
 # ------------------------------------------------------------------ /resume, /clear, /mode
@@ -109,10 +111,10 @@ def test_repl_resume_replaces_the_previous_sessions_earlier_cost(env, capsys):
     assert env.run("-r", a[:8], lines=["go on in a", f"/resume {b[:8]}", "go on in b", "/exit"],
                    interactive=True) == 0
     first, second = turn_lines(capsys.readouterr().out)
-    assert dollars(first, "session ") == pytest.approx(a_usd + dollars(first, "≈"), abs=1e-3)
+    assert dollars(first, "session (incl. resumed) ") == pytest.approx(a_usd + dollars(first, "≈"), abs=1e-3)
     t = dollars(second, "≈")
-    assert t < b_usd  # the turn after /resume is its own
-    assert dollars(second, "session ") == pytest.approx(b_usd + t, abs=1e-3)  # b's earlier cost, not a's on top
+    assert t < 1.5 * b_usd  # the turn after /resume is its own (b's cost on top would make it about twice b_usd)
+    assert dollars(second, "session (incl. resumed) ") == pytest.approx(b_usd + t, abs=1e-3)  # b's earlier cost, not a's on top
     assert saved_usd(b) == pytest.approx(b_usd + t, abs=1e-3)
 
 
@@ -124,7 +126,7 @@ def test_clear_starts_the_new_session_at_zero(env, capsys):
     assert env.run("-c", lines=["more", "/clear", "/usage", "fresh start", "/exit"], interactive=True) == 0
     out = capsys.readouterr().out
     first, second = turn_lines(out)
-    assert dollars(first, "session ") > dollars(first, "≈")
+    assert dollars(first, "session (incl. resumed) ") > dollars(first, "≈")
     assert dollars(second, "session ") == dollars(second, "≈")  # the new session is this one turn
     assert "No requests yet." in out[out.index("Conversation cleared."):]  # /usage right after /clear
     new = next(p.stem for p in env.files() if _store().load(p.stem).title == "fresh start")

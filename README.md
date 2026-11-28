@@ -12,8 +12,6 @@ shh-code can do most of what other coding agents do, but privately. It works in 
 >
 > shh-code is an independent project and is not affiliated with Tinfoil.
 
-
-
 ## Why it's private
 
 Where your prompts go, from least private to most private:
@@ -144,6 +142,7 @@ The REPL commands you'll use most:
 | `/web` | show or change where searches and fetches go |
 | `/auto on\|off` | approve edits, memory writes and sandboxed Bash, still asking the risky ones |
 | `/memory` | list and manage saved notes; `# text` saves one |
+| `! command` | run a command yourself, outside the sandbox; the model sees its output with your next message |
 | `/mode chat\|code` | switch between the coding agent and a general assistant |
 
 And the flags:
@@ -236,7 +235,7 @@ Contributions are welcome: bug reports, ideas and pull requests all help, at [gi
 
 ## Support
 
-If shh is useful to you and you'd like to help keep it going, you can support its development through [Buy Me a Coffee](https://buymeacoffee.com/maksympetkus). <!-- TODO: replace USERNAME --> Thank you; it makes a real difference.
+If shh is useful to you and you'd like to help keep it going, you can support its development through [Buy Me a Coffee](https://buymeacoffee.com/maksympetkus). Thank you; it makes a real difference.
 <!-- [GitHub Sponsors](https://github.com/sponsors/maksympetkus) or  -->
 
 ## Licence

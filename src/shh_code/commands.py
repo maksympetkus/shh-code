@@ -14,6 +14,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("/audit", "this session's per-turn verification records"),
     ("/usage", "tokens in/out/cached, context use and the cost estimate"),
     ("/todos", "the main agent's and recent sub-agents' todo lists"),
+    ("/plan", "the same as /todos"),
     ("/model", "list the models, or attest one and switch to it"),
     ("/effort", "show or set the reasoning effort"),
     ("/attest", "attest the model's enclave again now; /attest status shows each attestation"),

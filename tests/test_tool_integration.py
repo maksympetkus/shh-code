@@ -13,6 +13,7 @@ from shh_code.permissions import GATED_TOOLS
 from shh_code.safetools import SAFE_TOOLS
 from shh_code.status import StatusLine
 from shh_code.subagent import ACCESS, EXPLORE_TOOLS, StatusBoard, SubAgent, tools_for
+from shh_code.timing import TurnTiming
 from shh_code.tools import AGENT_TOOL, TOOLS
 from test_subagents import emu, make, requests_of, tc
 
@@ -51,7 +52,7 @@ def test_native_schemas_cover_every_tool_with_items(tmp_path):
     assert by_name["MultiEdit"]["properties"]["edits"]["items"]["required"] == ["old_string", "new_string"]
     assert by_name["Git"]["properties"]["args"]["items"] == {"type": "string"}
     assert by_name["TodoWrite"]["properties"]["todos"]["items"]["properties"]["status"]["enum"] == [
-        "pending", "in_progress", "completed"]
+        "pending", "in_progress", "completed", "dropped"]
     json.dumps(schemas)  # serialisable as sent
 
 
@@ -136,7 +137,7 @@ def test_each_agent_has_its_own_todo_list_behind_one_schema(tmp_path):
         "dig in": [("", [tc("TodoWrite", "t2", todos=todos_sub)]), ("found it", [])],
     })
     assert agent.run_turn("go").status == "done"
-    assert agent.todos.current() == "Planning" and agent.todos.render() == "[>] plan"
+    assert agent.todos.current() == "plan" and agent.todos.render() == "[>] plan"
     sub = agent.sub_todos["general#1"]
     assert sub.render() == "[x] dig\n[>] report" and sub is not agent.todos
     # same schema for parent and sub-agent, so the cached prompt prefix is unchanged
@@ -165,11 +166,13 @@ def test_status_line_shows_the_todo_in_progress(tmp_path):
     agent, _, _, _ = make(tmp_path, {}, status=status)
     agent.todos.replace([{"content": "write the tests for the new tools please", "status": "in_progress",
                           "activeForm": "Writing the tests for the new safe tools and their integration"}])
+    assert agent.todo_segment() == []  # between turns: nothing
+    agent.turn_timing = TurnTiming(agent.clock())
     status.set(THINK)
     line = stream.getvalue()
-    assert "Thinking… 0s · ▸ Writing the tests for the new safe tool…" in line
+    assert "Thinking… 0s · ▸ 1/1 write the tests for the new tools please · 0s" in line
     agent.todos.replace([])
-    assert agent.todo_segment() == ""
+    assert agent.todo_segment() == []  # no list, and the turn is not long yet
 
 
 def test_status_board_shows_a_sub_agents_todo():

@@ -25,6 +25,13 @@ writes that file, and once one has switched the disk copy off it stays off for t
 dated in the future (a clock that went back) is dropped when read, so it can never turn fresh once the clock
 catches up, and each body is stored with its sha256, an entry whose body no longer matches being dropped too. A
 damaged file is ignored and replaced; it is only a cache.
+
+Two runs that start at once (two terminals, or a sandbox and the Mac behind one address) would both miss the
+cache and both ask GitHub. A fetch of a missing or stale reply therefore runs under fetching(key): an exclusive
+flock on a small lock file for that request path next to the cache file (0600, opened without following a
+symlink, refused unless it is a regular file of ours). The process that waited for it looks in the cache again
+before asking GitHub. The lock is only a saving, never a condition: after LOCK_TIMEOUT seconds, or when the lock
+file cannot be made, the fetch goes ahead without it. Threads of one process already share a fetch (url_lock).
 """
 from __future__ import annotations
 
@@ -42,11 +49,18 @@ from pathlib import Path
 
 from .. import jsondepth
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 TTL_SECONDS = 600  # how long a reply is reused without asking GitHub; also the withdrawal-detection delay
 FILE_NAME = "github_cache.json"
 KEEP_SECONDS = 7 * 24 * 3600  # entries older than this are dropped from the file (their ETag is rarely still good)
 MAX_FILE_BYTES = 8 << 20
 CLOCK_SLACK = 5.0  # seconds an entry may be dated ahead of the clock (another process's clock read)
+LOCK_TIMEOUT = 3.0  # seconds to wait for another process's fetch of the same reply before fetching anyway
+LOCK_WAIT = 0.05
 
 
 @dataclass
@@ -141,6 +155,56 @@ def get(key: str) -> tuple[Entry | None, bool]:
     if ok:
         _local.hits = hits() + 1
     return e, ok
+
+
+def lock_path(key: str) -> Path | None:
+    """The lock file for fetching key, beside the cache file; None when there is no disk copy."""
+    path = _path
+    if path is None:
+        return None
+    return path.parent / f".{FILE_NAME}.{hashlib.sha256(key.encode()).hexdigest()[:16]}.lock"
+
+
+@contextlib.contextmanager
+def fetching(key: str) -> Iterator[bool]:
+    """Hold the cross-process lock for fetching key (see the module docstring). Yields whether it is held: False
+    when there is no disk copy, the lock file is unusable, or another process kept it for LOCK_TIMEOUT."""
+    lock = lock_path(key) if _enabled else None
+    fd = _acquire(lock) if lock is not None and fcntl is not None else None
+    try:
+        yield fd is not None
+    finally:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def _acquire(lock: Path) -> int | None:
+    from ..paths import make_private_dir
+
+    try:
+        make_private_dir(lock.parent)
+        fd = os.open(lock, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        getuid = getattr(os, "getuid", None)
+        if not stat.S_ISREG(st.st_mode) or (getuid is not None and st.st_uid != getuid()):
+            raise OSError("not a regular file of ours")
+        deadline = time.monotonic() + LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(LOCK_WAIT)
+    except OSError:
+        os.close(fd)
+        return None
 
 
 def _future(e: Entry) -> bool:

@@ -11,6 +11,7 @@ import time
 
 import pytest
 
+from shh_code.escwatch import PROMPT_GRACE
 from test_pty_esc import SCRIPT as ESC_SCRIPT
 
 SCRIPT = ESC_SCRIPT.replace(
@@ -90,7 +91,13 @@ def question_shown(term):
     """The whole outside-path question is on screen, up to its last character ("... this session: "). Waiting
     for less (just "[a]lways for") can read the screen before the rest of the question has arrived. Checked on
     the flattened screen: the line carries the temp path, so the wrap can fall inside "this session:"."""
-    return lambda _s: "[a]lways for" in term.flat() and term.flat().rstrip().endswith("this session:")
+    def shown(_s):
+        if "[a]lways for" in term.flat() and term.flat().rstrip().endswith("this session:"):
+            time.sleep(PROMPT_GRACE + 0.1)  # a question reads only keys pressed after it was shown
+            return True
+        return False
+
+    return shown
 
 
 def test_always_for_the_directory(term):

@@ -11,7 +11,16 @@ the session that was already attested (and, on Tinfoil, the TLS pin to the attes
 reply goes through exactly the same checks as the parent's. A sub-agent whose reply fails verification
 raises the VerificationError instead of handling it; the batch is cancelled and the parent ends the turn
 the way it does for its own replies (reply discarded, session dropped, re-attestation before the next
-request). Tool calls only run after their reply has been verified, as in the parent.
+request). Tool calls only run after their reply has been verified, as in the parent. The same goes for an
+account-wide refusal (out of credit, API key rejected): every sub-agent stops, and the parent's turn says so
+once. Reports that siblings finished before such a stop are kept.
+
+Everything else fails one sub-agent at most, never the batch or the parent's turn: each sub-agent ends
+finished, cut (its report hit max_tokens even after being asked to go on) or failed with a reason, plus what
+it had done so far (partial_work). Network trouble is retried first: the backend resends a request that got a
+429, a busy front end (502/503/504 without EHBP sealing), an authenticated 5xx or no reply headers in time,
+and the sub-agent resends a reply that broke off half way, each with backoff, out of one budget of MAX_ATTEMPTS
+sends per reply. After a 429, no new sub-agent starts until fewer than RATE_LIMITED_PARALLEL are running.
 
 The terminal stays with the main thread. Workers report progress to a shared status board (one status
 row per running sub-agent) and hand permission prompts and notes to the main thread, which asks
@@ -31,6 +40,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import cast
 
+from . import sublog
 from .activity import WEB, web_label
 from .agent import (
     BASE_TOOLS,
@@ -41,12 +51,14 @@ from .agent import (
     ProtectedRecord,
     TurnResult,
     max_tokens_problem,
+    rate_limited_text,
     short_todo,
 )
 from .backends.base import (
     AGENTS,
     ATTEST,
     IDLE,
+    RATE_LIMIT,
     THINK,
     TOOL,
     WRITE,
@@ -62,8 +74,19 @@ from .permissions import GATED_TOOLS, USER_DENIED, Decision, Permissions
 from .status import LABELS, MODEL_PHASES, Row
 from .timing import fmt_secs
 from .tlspin import MAX_CONNECTIONS
-from .toolcalls import ToolCall
-from .tools import AGENT_TOOL_NAME, MAX_BASH_TIMEOUT, SUBAGENT_TYPES, Tool, cut_summary, cut_value, kill_commands
+from .toolcalls import ToolCall, parse_tool_calls
+from .tools import (
+    AGENT_TOOL_NAME,
+    MAX_BASH_TIMEOUT,
+    SUBAGENT_TYPES,
+    Tool,
+    cut_summary,
+    cut_value,
+    escape_shh_tags,
+    kill_commands,
+    plain_text,
+    redact,
+)
 from .ui import UI
 from .usage import context_window
 
@@ -71,15 +94,29 @@ EXPLORE_TOOLS = ("Read", "Glob", "Grep", "Calc", "DateTime", "LS", "FileInfo", "
                  "RegexTest", "Git")
 CANCEL_GRACE = 5.0  # seconds to wait for sub-agents to stop after Ctrl-C or a verification failure
 MAX_PARALLEL = MAX_CONNECTIONS
+# after a 429 in this batch, no new sub-agent starts until fewer than this many are running (those already
+# running are not stopped)
+RATE_LIMITED_PARALLEL = 2
 POLL = 0.1
+PARTIAL_TEXT_CHARS = 2_000  # of a failed sub-agent's last text in its result (partial_work)
+PARTIAL_FILES = 30  # files read (and files changed) named in it
+SUB_CHANGED_HEAD = "[shh-code: files this sub-agent changed: "  # compaction.py reads it back
+FILE_CHANGING = ("Write", "Edit", "MultiEdit")  # tools whose ok result means the file at "path" changed
+# one more request, without tools, when a sub-agent's run ends without a report (no text, or the turn limit)
+REPORT_NOW = ("[shh-code: {why}. Only your final reply reaches the agent that gave you the task, so write your "
+              "final report now in plain text: what you did or found, and which files you changed. You cannot "
+              "call tools any more.]")
+REASONING_ONLY = ("[shh-code: the sub-agent wrote no report text, only reasoning; this is that reasoning, "
+                  "passed on as its report]")
 
 ROLE = """
 # Your role: {kind} sub-agent
 Another agent (the parent) gave you the task in the next message. You cannot see its conversation, and \
 the user does not see your messages: only your final reply goes back to the parent, as the result of \
 its tool call. {access}
-Do the task with your tools. Then end with a concise final report in plain text, without a tool call: what \
-you found or did, with file paths and line numbers where they help. Keep the report under about {budget} \
+Do the task with your tools: search with Grep before reading, and read a large file in ranges (offset and \
+limit), not whole. Then end with a concise final report in plain text, without a tool call: what \
+you found or did, with file:line references where they help. Keep the report under about {budget} \
 characters: it is the only thing the parent sees. If the user denies one of your tool calls, you are stopped \
 at once and the parent is told; never work around a denial.
 """
@@ -121,6 +158,7 @@ class MainThread:
         self._q: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
         self.closed = False  # set once the batch is over and nothing drains the queue any more
+        self.errors: list[Exception] = []  # what failed while showing posted lines (shown once, after the batch)
 
     def post(self, fn: Callable[[], object], *, urgent: bool = False) -> None:
         """Run fn on the main thread. Once the batch is closed, an urgent fn (a protected-change alarm from a
@@ -154,10 +192,13 @@ class MainThread:
         except queue.Empty:
             return
         try:
-            if done is None or not self.cancel.is_set():
-                result = fn()
-                if box is not None:
-                    box[0] = result
+            if done is None:
+                try:
+                    fn()
+                except Exception as e:  # noqa: BLE001 - a line that cannot be shown must not lose the reports
+                    self.errors.append(e)
+            elif not self.cancel.is_set():
+                box[0] = fn()
         finally:
             if done is not None:
                 done.set()
@@ -360,6 +401,10 @@ class SubUI:
 
     info = success = line
 
+    def wrap(self, text: str, indent: str = "  ", hang: str = "    ", stream=None) -> list[str]:
+        """Rows for line(), which shows nothing here: Agent._show_result wraps a failed call's result with it."""
+        return [text]
+
     def ensure_newline(self) -> None:
         pass
 
@@ -484,7 +529,9 @@ class SubAgent(Agent):
                          effort=settings.get("effort", parent.effort), compact_threshold=parent.compact_threshold,
                          memory=parent.memory, web=parent.web,
                          # the same startup instructions; what it loads on the way stays in its own context
-                         lazy_instructions=parent.lazy_instructions)
+                         lazy_instructions=parent.lazy_instructions, steps=parent.steps,
+                         # its own conversation only: the parent's archive and history are never handed over
+                         history_search=parent.history_search)
         self.sessions = parent.sessions
         model = settings.get("model")
         if model and model != parent.model:
@@ -507,13 +554,16 @@ class SubAgent(Agent):
         self.cancel = cancel
         self.raise_verification = True  # a failed reply ends the parent's whole turn
         self.verified_lines: list[str] = []
+        self.calls_made: list[tuple[str, dict]] = []  # (tool, arguments) of every call it ran or asked for
+        self.files_read: list[str] = []  # paths whose Read returned ok (a refused or failed Read is not here)
+        self.files_changed: list[str] = []  # paths whose Write, Edit or MultiEdit returned ok
         access = ACCESS_NO_BASH if kind == "general" and "Bash" not in self.tools else ACCESS[kind]
         self.history[0]["content"] += ROLE.format(kind=kind, access=access, budget=f"{MAX_REPORT_CHARS:,}")
         if "TodoWrite" in self.tools:
             parent.keep_sub_todos(label, self.todos)  # /todos shows it, also after the sub-agent finished
             board = getattr(ui, "board", None)
             if board is not None:
-                board.track_todos(getattr(ui, "key", label), self.todos.current)
+                board.track_todos(getattr(ui, "key", label), self.todos.progress)
 
     def _instructions_note(self, text: str) -> None:
         """Shown on the main screen whatever --verbose says, tagged with the sub-agent's label."""
@@ -525,6 +575,60 @@ class SubAgent(Agent):
         self.responses_verified += 1
         self.verified_lines.append(line)
         self.ui.note(f"reply {self.responses_verified} {line}")
+
+    def _execute(self, call: ToolCall) -> tuple[str, str]:
+        self.calls_made.append((call.name, call.arguments))  # for partial_work, should the sub-agent fail
+        return self._note_read(call, super()._execute(call))
+
+    def _collect(self, call: ToolCall) -> tuple[str, str]:
+        """A no-prompt call started early (a Read among them) is counted like the others."""
+        self.calls_made.append((call.name, call.arguments))
+        return self._note_read(call, super()._collect(call))
+
+    def _note_read(self, call: ToolCall, result: tuple[str, str]) -> tuple[str, str]:
+        """Keep the path of a Read that returned ok, for partial_work; a refused one (a key file, a path out of
+        scope) or a failed one is never listed."""
+        path = call.arguments.get("path") if isinstance(call.arguments, dict) else None
+        if result[0] == "ok" and isinstance(path, str) and path:
+            if call.name == "Read":
+                self.files_read.append(path)
+            elif call.name in FILE_CHANGING:
+                self.files_changed.append(path)
+        return result
+
+    def _stream_one_reply(self):
+        reply = super()._stream_one_reply()
+        if isinstance(reply, str):  # verified
+            sublog.log("reply", self.label, finish_reason=getattr(self.backend, "last_finish_reason", None),
+                       text_chars=len(reply), reasoning_chars=len(self.last_reasoning),
+                       tool_calls=len(self._native_calls), tools_offered=not self._no_tools)
+        else:
+            sublog.log("reply_failed", self.label, outcome=getattr(reply, "status", type(reply).__name__))
+        return reply
+
+    def ask_for_report(self, why: str) -> tuple[str, bool]:
+        """The run ended without a report: one more request, without tools, asks for it. Returns (report,
+        from_reasoning): the reply's text, else the reasoning of that reply or of the last one before it (a model
+        whose answer arrived only as reasoning), else ("", False). Nothing is asked once the batch was stopped."""
+        earlier = self.last_reasoning.strip()
+        if self._cancelled():
+            return earlier, bool(earlier)
+        sublog.log("ask_report", self.label)
+        self._add_user(REPORT_NOW.format(why=why))
+        self._no_tools = True
+        try:
+            reply = self._stream_whole_reply()
+        finally:
+            self._no_tools = False
+            self._native_calls = []  # a call it made anyway is never run
+        text = ""
+        if not isinstance(reply, TurnResult):
+            self.history.append({"role": "assistant", "content": reply})
+            text = (reply if self.native else parse_tool_calls(reply, list(BASE_TOOLS)).text).strip()
+        if text:
+            return text, False
+        reasoning = self.last_reasoning.strip() or earlier
+        return reasoning, bool(reasoning)
 
 
 @dataclass
@@ -542,6 +646,7 @@ class Job:
     error: BaseException | None = None
     started: float = 0.0
     alarms: list = field(default_factory=list)  # the protected changes its Bash calls made (SubUI.protected_changes)
+    sub: SubAgent | None = None  # once it was made: for its partial work if the batch stops on an internal error
 
     @property
     def runs_on(self) -> str:
@@ -685,7 +790,14 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
     waiting = list(jobs)
     running: list[threading.Thread] = []
     try:
+        slowed = False
         while (waiting or running) and not batch.cancel.is_set():
+            if batch.rate_limited.is_set() and not slowed:
+                slowed = True
+                limit = min(limit, RATE_LIMITED_PARALLEL)
+                if waiting:
+                    parent.ui.info(f"  The provider is rate limiting requests: no new sub-agent starts until fewer "
+                                   f"than {limit} are running.")
             while waiting and len(running) < limit:
                 job = waiting.pop(0)
                 t = threading.Thread(target=_work, args=(job, parent, board, main, batch), daemon=True,
@@ -712,13 +824,23 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
             except KeyboardInterrupt:  # one more, held off until the lines were shown: this one goes on anyway
                 pass
             for job in jobs:
-                if job.status == "ok":
+                if job.status in ("ok", "cut"):
                     results[job.call.id] = _keep(parent, job)
             parent._agent_results.update(results)
         failed = _verification_error(jobs)
         if failed is not None:  # a forged reply outranks the Ctrl-C: the exit code must say so
             raise failed from None
         raise
+    except Exception as e:  # noqa: BLE001 - a bug on the main thread: every call still gets a clear result
+        batch.cancel.set()
+        _halt(parent, batch)
+        detail = _scrubbed(f"{type(e).__name__}: {e}")[:300]
+        parent.ui.error(f"Internal error while running the sub-agents ({detail}); they were stopped.")
+        for job in jobs:
+            if job.status not in ("ok", "cut"):
+                job.status, job.text = "error", _failed(
+                    f"shh-code hit an internal error while running the sub-agents ({detail}), so this one was "
+                    "stopped", job.sub)
     finally:
         # what the sub-agents posted (a protected-change warning above all) is shown before the batch ends,
         # also on the way out of an error; a straggler's later alarm goes straight to the screen
@@ -727,17 +849,24 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
         finally:  # a held Ctrl-C raised out of main.close() still takes the status rows away
             board.close()
     failed = _verification_error(jobs)
-    if failed is not None:
-        raise failed
     refused = _refusal(jobs)
-    if refused is not None:
-        raise refused
+    if failed is not None or refused is not None:
+        # the run's hard stop (a forged reply) or the account's refusal ends the turn; what siblings had
+        # finished, each reply verified, still goes into the history (Agent._pending_result)
+        for job in jobs:
+            if job.status in ("ok", "cut"):
+                results[job.call.id] = _keep(parent, job)
+        parent._agent_results.update(results)
+        raise failed if failed is not None else cast(ProviderRefusal, refused)
     if batch.denied is not None:  # the parent's turn ends too: Agent._run_*_turn skip the rest of the reply
         label, parent._denial = batch.denied
         parent.ui.warn(f"  [{label}] {_on_screen(next(j.text for j in jobs if j.label == label))}")
         for job in jobs:
-            if job.label != label and job.status != "ok":
+            if job.label != label and job.status not in ("ok", "cut"):
                 job.status, job.text = "error", f"stopped: {parent._denial_phrase()} in {label}"
+    if main.errors:
+        shown = _scrubbed(f"{type(main.errors[0]).__name__}: {main.errors[0]}")[:300]
+        parent.ui.warn(f"  Part of the sub-agents' output could not be shown ({shown}); their results are unaffected.")
     for job in jobs:
         results[job.call.id] = _keep(parent, job)
     return results
@@ -752,7 +881,18 @@ def _keep(parent: Agent, job: Job) -> tuple[str, str]:
         "description": job.description, "status": job.status,
         "report": job.text, "tokens_in": used.prompt, "tokens_out": used.completion})
     header = f"[note: {job.note}]\n\n" if job.note else ""
-    return job.status, header + cap_report(job.text, job.label)
+    return job.status, header + cap_report(job.text, job.label) + _changed_footer(job)
+
+
+def _changed_footer(job: Job) -> str:
+    """For a finished sub-agent that changed files: a line shh-code writes (not the sub-agent) naming them, so the
+    parent's history records them and compaction's file ledger can list them. A failed one names them in its
+    partial work already."""
+    changed = list(dict.fromkeys(job.sub.files_changed)) if job.sub is not None else []
+    if job.status not in ("ok", "cut") or not changed:
+        return ""
+    rest = f" and {len(changed) - PARTIAL_FILES} more" if len(changed) > PARTIAL_FILES else ""
+    return _scrubbed(f"\n\n{SUB_CHANGED_HEAD}{', '.join(changed[:PARTIAL_FILES])}{rest}]")
 
 
 @dataclass
@@ -763,6 +903,9 @@ class Batch:
     backends: list[Backend] = field(default_factory=list)  # other models' backends the sub-agents use
     # (label, (tool, summary, by the user)) of the sub-agent whose tool call was denied: the batch stops
     denied: tuple[str, tuple[str, str, bool]] | None = None
+    # set at the batch's first 429: from then on no new sub-agent starts until fewer than RATE_LIMITED_PARALLEL
+    # are running
+    rate_limited: threading.Event = field(default_factory=threading.Event)
 
 
 def _halt(parent: Agent, batch: Batch, *, kill: bool = True) -> None:
@@ -794,8 +937,9 @@ def _verification_error(jobs: list[Job]) -> VerificationError | None:
 
 
 def _refusal(jobs: list[Job]) -> ProviderRefusal | None:
-    """The first provider refusal of the batch (the others, usually the same one, are not shown)."""
-    return next((j.error for j in jobs if isinstance(j.error, ProviderRefusal)), None)
+    """The first account-wide provider refusal of the batch (the others, usually the same one, are not shown).
+    A sub-agent still rate limited after its retries failed on its own and is not one of these."""
+    return next((j.error for j in jobs if isinstance(j.error, ProviderRefusal) and j.error.kind != RATE_LIMIT), None)
 
 
 def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: Batch) -> None:
@@ -810,8 +954,16 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
         main.post(lambda: parent.ui.note(f"[{job.display}] {text}"))
 
     backend.bind_thread_note(note)
+
+    def on_retry(error: BackendError, delay: float, attempt: int) -> None:
+        if isinstance(error, ProviderRefusal) and error.kind == RATE_LIMIT:
+            batch.rate_limited.set()  # run_agents starts fewer sub-agents at once from now on
+
+    backend.bind_thread_retry(on_retry)
     job.started = time.monotonic()
     sub = None
+    failure = ""  # the class of the exception that ended it, for the lifecycle log
+    sublog.log("start", job.label, kind=job.kind, model=job.model or None)
     try:
         if cancel.is_set():
             job.status, job.text = "error", "not run: the sub-agents were cancelled"
@@ -832,38 +984,53 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
             batch.backends.append(backend)
             backend.bind_thread_status(ui.set_status)
             backend.bind_thread_note(note)
+            backend.bind_thread_retry(on_retry)
             # a re-attestation during the turn (after a dropped session, or with --reattest-every-request)
             # is recorded too, since the turn's audit only reads the main backend's latest attestation
             backend.bind_thread_attested(lambda r: _attested(parent, job, main, r, again=True))
         board.set_backend(job.label, backend)  # the row's claims come from this backend's own session
-        sub = SubAgent(parent, job.kind, job.label, ui, main, cancel, backend=backend, settings=job.settings,
-                       batch=batch)
+        sub = job.sub = SubAgent(parent, job.kind, job.label, ui, main, cancel, backend=backend,
+                                 settings=job.settings, batch=batch)
         result = sub.run_turn(job.prompt)
         job.status, job.text = _outcome(result, sub, ui)
         if result.status == "denied" and sub._denial is not None:
             batch.denied = batch.denied or (job.label, sub._denial)
             cancel.set()  # a denial ends the parent's turn: stop the siblings too
     except VerificationError as e:
+        failure = type(e).__name__
         cancel.set()  # SubAgent already did this before unwinding; the whole turn ends
         job.status, job.text = "error", f"verification failed: {e}"
         if not batch.user_cancel.is_set():  # after Ctrl-C cut the connection, a broken reply is expected
             job.error = e
     except ProviderRefusal as e:
-        cancel.set()  # out of credit, key rejected, rate limited: every sub-agent and the parent's turn stop
+        failure = type(e).__name__
+        if e.kind == RATE_LIMIT:  # (from a tool's own request, e.g. the web reader) only this sub-agent fails
+            job.status, job.text = "error", _failed(rate_limited_text(e), sub)
+            return
+        cancel.set()  # out of credit, key rejected: every sub-agent and the parent's turn stop
         job.status, job.text = "error", f"stopped: the provider refused the request ({e.kind})"
         if not batch.user_cancel.is_set():
             job.error = e
+    except BackendError as e:  # a request of one of its tools failed: this sub-agent fails, the rest go on
+        failure = type(e).__name__
+        job.status, job.text = "error", _failed(str(e), sub)
     except Exception as e:  # noqa: BLE001 - a bug in one sub-agent should not take the others down
-        job.status, job.text = "error", f"the sub-agent crashed ({type(e).__name__}: {e})"
+        failure = type(e).__name__
+        job.status, job.text = "error", _failed(f"the sub-agent crashed ({type(e).__name__}: {e})", sub)
         if not cancel.is_set():
             job.error = e
     finally:
         backend.bind_thread_status(None)
         backend.bind_thread_note(None)
         backend.bind_thread_attested(None)
+        backend.bind_thread_retry(None)
         parent.backend.bind_thread_status(None)
         parent.backend.bind_thread_note(None)
+        parent.backend.bind_thread_retry(None)
         board.remove(job.label)
+        sublog.log("end", job.label, status=job.status, report_chars=len(job.text),
+                   reasoning_only=REASONING_ONLY in job.text, error=failure or None,
+                   seconds=round(time.monotonic() - job.started, 1))
         if job.error is None and not cancel.is_set():
             main.post(lambda: _show_done(parent, job, sub))
 
@@ -904,18 +1071,90 @@ def _attested(parent: Agent, job: Job, main: MainThread, report, *, again: bool 
 
 
 def _outcome(result: TurnResult, sub: SubAgent, ui: SubUI) -> tuple[str, str]:
+    """(status, text) of a sub-agent's run: "ok" (finished), "cut" (its report still hit max_tokens after the
+    continuations and ends with CUT_MARK), "denied", or "error" with the reason and its partial work."""
     if result.status == "done":
-        return "ok", result.text.strip() or "(the sub-agent finished without a report)"
+        text = result.text.strip()
+        if text:
+            return ("cut" if result.cut else "ok"), text
+        report, from_reasoning = sub.ask_for_report("you ended without writing a final report")
+        if not report:
+            return "error", _failed("it ended without writing a report, also when asked once more for one", sub,
+                                    unfinished=False)
+        if from_reasoning:
+            return "ok", f"{REASONING_ONLY}\n\n{_scrubbed(report)}"
+        return ("cut" if sub.last_reply_cut else "ok"), report
     if result.status == "denied":
         return "denied", f"stopped: {sub._denial_phrase()} ({sub._denial[1] if sub._denial else result.tool})"
     if result.status == "max_iterations":
-        return "error", (f"stopped at turn limit: the sub-agent used all {sub.max_iterations} turns "
-                         f"without finishing. Its last message:\n{result.text.strip() or '(none)'}")
+        head = f"stopped at turn limit: the sub-agent used all {sub.max_iterations} turns without finishing."
+        report, from_reasoning = sub.ask_for_report(f"you have used all {sub.max_iterations} rounds of tool calls "
+                                                    "this task allows")
+        if report:
+            body = f"{REASONING_ONLY}\n\n{_scrubbed(report)}" if from_reasoning else report
+            return "error", f"{head} Its report when asked for one:\n{body}" + _partial_files(sub)
+        return "error", f"{head} Its last message:\n{result.text.strip() or '(none)'}" + _partial_files(sub)
     if result.status == "cancelled":
         return "error", "cancelled before the sub-agent finished"
     if result.status == "malformed":
-        return "error", "the sub-agent kept sending tool calls that could not be parsed and was stopped"
-    return "error", f"the sub-agent stopped: {ui.last_error or result.status}"
+        return "error", _failed("it kept sending tool calls that could not be parsed", sub)
+    reason = result.reason or ui.last_error or result.status
+    return "error", _failed(reason, sub)
+
+
+def _failed(reason: str, sub: SubAgent | None, *, unfinished: bool = True) -> str:
+    """'failed: <reason>' and what the sub-agent had done (partial_work), so the parent can hand the rest on."""
+    reason = _scrubbed(" ".join(reason.split())).rstrip(".")
+    return f"failed: {reason}." + (partial_work(sub, unfinished=unfinished) if sub is not None else "")
+
+
+def partial_work(sub: SubAgent, *, unfinished: bool = True) -> str:
+    """What a sub-agent that failed had got done, for its parent: its last text (the first PARTIAL_TEXT_CHARS),
+    the files it read and changed and the tools it used. "" when it had done nothing. unfinished=False: it may well
+    have done the task and only the report is missing, so the parent is told to check rather than redo it."""
+    last = sub.partial_text.strip()
+    if not last:
+        last = next((str(m.get("content") or "").strip() for m in reversed(sub.history[1:])
+                     if m.get("role") == "assistant" and str(m.get("content") or "").strip()), "")
+    out = ""
+    if last:
+        last = _scrubbed(last)
+        cut = len(last) - PARTIAL_TEXT_CHARS
+        more = f"\n[... {cut} more chars not shown]" if cut > 0 else ""
+        out += f"\n\nIts last text before it stopped:\n{last[:PARTIAL_TEXT_CHARS]}{more}"
+    out += _partial_files(sub)
+    if out and unfinished:
+        out += "\n\nHand the unfinished part to a new sub-agent with a narrower task, or do it yourself."
+    elif out:
+        out += ("\n\nIts work may be complete: check the files it changed before redoing anything; the missing "
+                "report is not a sign that the tool is broken.")
+    return out
+
+
+def _partial_files(sub: SubAgent) -> str:
+    """'Files read: a.py, b.py' and 'Tools used: Read x3, Grep x1' lines ("" when it ran no tools)."""
+    if not sub.calls_made:
+        return ""
+    files = list(dict.fromkeys(sub.files_read))  # only Reads that returned ok (SubAgent._note_read)
+    counts: dict[str, int] = {}
+    for name, _args in sub.calls_made:
+        counts[name] = counts.get(name, 0) + 1
+    out = ""
+    if files:
+        rest = f" and {len(files) - PARTIAL_FILES} more" if len(files) > PARTIAL_FILES else ""
+        out += _scrubbed(f"\nFiles read: {', '.join(files[:PARTIAL_FILES])}{rest}")
+    changed = list(dict.fromkeys(sub.files_changed))
+    if changed:
+        rest = f" and {len(changed) - PARTIAL_FILES} more" if len(changed) > PARTIAL_FILES else ""
+        out += _scrubbed(f"\nFiles changed: {', '.join(changed[:PARTIAL_FILES])}{rest}")
+    out += "\nTools used: " + ", ".join(f"{n} x{c}" for n, c in counts.items())
+    return "\n" + out
+
+
+def _scrubbed(text: str) -> str:
+    """Model-chosen text (a path, its last words) as a tool result carries it: escape sequences dropped, any
+    loaded key taken out, shh-code's own tags defused."""
+    return escape_shh_tags(redact(plain_text(text)))
 
 
 def _on_screen(text: str) -> str:
@@ -934,8 +1173,9 @@ def _show_done(parent: Agent, job: Job, sub: SubAgent | None) -> None:
     replies = f"{n} repl{'y' if n == 1 else 'ies'}"
     if n:  # no clause for a sub-agent that got no reply through
         replies += ", each verified ✓ (strict)"
-    state = "finished" if job.status == "ok" else "stopped"
+    state = {"ok": "finished", "cut": "finished, report cut at max_tokens", "error": "failed"}.get(job.status,
+                                                                                                "stopped")
     used = parent.usage.session(job.label)
     tokens = f" · {used.summary('').strip()}" if used.requests else ""
     parent.ui.info(f"  [{job.display}] {state} in {fmt_secs(time.monotonic() - job.started)} · {replies}{tokens}")
-    parent._show_result(job.status == "ok", _on_screen(job.text))
+    parent._show_result(job.status in ("ok", "cut"), _on_screen(job.text))

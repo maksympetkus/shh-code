@@ -1,5 +1,5 @@
 """Provider refusals (out of credit, API key rejected, rate limited): classification in the backend, no retry
-for 402/401, the 429 retry, one message per turn however many sub-agents hit it, --verbose detail, the -p
+for 402/401, the 429 retries (RETRY_DELAYS, jitter replaced by the plain figure here), one message per turn however many sub-agents hit it, --verbose detail, the -p
 exit code and the session wording (saved, not yet saved, incognito). Offline, with fakes only."""
 import io
 import json
@@ -81,6 +81,7 @@ def ok(server):
 def sleeps(monkeypatch):
     got = []
     monkeypatch.setattr(netretry, "sleep", got.append)
+    monkeypatch.setattr(tb, "_jitter", lambda delay: delay)
     return got
 
 
@@ -119,7 +120,7 @@ def test_429_is_retried_and_can_succeed(monkeypatch, sleeps):
               refused(server, 429, '{"error": {"code": "rate_limit_exceeded"}}'), ok(server))
     b = make_backend(seq, monkeypatch)
     assert [(ev.kind, ev.text) for ev in send(b)] == [("content", "hi")]
-    assert seq.calls == 3 and sleeps == list(tb.RATE_LIMIT_DELAYS)
+    assert seq.calls == 3 and sleeps == list(tb.RETRY_DELAYS[:2])
     assert b.last_verification().signature_ok
 
 
@@ -129,7 +130,8 @@ def test_429_gives_up_after_the_retries(monkeypatch, sleeps):
     b = make_backend(seq, monkeypatch)
     with pytest.raises(ProviderRefusal) as e:
         send(b)
-    assert e.value.kind == RATE_LIMIT and e.value.attempts == seq.calls == len(tb.RATE_LIMIT_DELAYS) + 1
+    assert e.value.kind == RATE_LIMIT and e.value.attempts == seq.calls == len(tb.RETRY_DELAYS) + 1
+    assert sleeps == list(tb.RETRY_DELAYS)
 
 
 def test_sibling_abort_during_the_429_backoff_sends_nothing_more(monkeypatch):
@@ -138,7 +140,7 @@ def test_sibling_abort_during_the_429_backoff_sends_nothing_more(monkeypatch):
     import threading
     import time
     monkeypatch.setattr(netretry, "sleep", time.sleep)  # the real wait, so the wake-up is what is tested
-    monkeypatch.setattr(tb, "RATE_LIMIT_DELAYS", (30.0, 30.0))
+    monkeypatch.setattr(tb, "RETRY_DELAYS", (30.0, 30.0))
     server = ehbp.ServerForTests()
     seq = Seq(refused(server, 429, '{"error": {"code": "rate_limit_exceeded"}}'), ok(server))
     b = make_backend(seq, monkeypatch)
@@ -186,11 +188,12 @@ def test_a_stopped_thread_never_sends_again(monkeypatch, sleeps):
 
 
 def test_other_errors_stay_plain_backend_errors(monkeypatch, sleeps):
+    """An authenticated 4xx that asking again cannot fix (here a 400) is not retried."""
     server = ehbp.ServerForTests()
-    b = make_backend(Seq(refused(server, 500, "{}")), monkeypatch)
+    b = make_backend(Seq(refused(server, 400, '{"error": {"code": "bad_request"}}')), monkeypatch)
     with pytest.raises(tb.BackendError) as e:
         send(b)
-    assert not isinstance(e.value, ProviderRefusal) and sleeps == []
+    assert not isinstance(e.value, (ProviderRefusal, tb.TransportError)) and sleeps == []
 
 
 # ---------------------------------------------------------------- one message per turn
@@ -460,9 +463,11 @@ def test_netretry_wait_wakes_early_under_the_real_time_source(monkeypatch):
     assert woken and time.monotonic() - started < 1.0
 
 
-@pytest.mark.parametrize("header, waits", [("7", [7.0, 7.0]), ("120", [30.0, 30.0]), ("0.5", [0.5, 0.5]),
-                                           ("soon", list(tb.RATE_LIMIT_DELAYS)), (None, list(tb.RATE_LIMIT_DELAYS))])
-def test_429_waits_as_long_as_retry_after_asks_up_to_30s(monkeypatch, sleeps, header, waits):
+# a Retry-After shorter than the backoff ("0.5") never shortens it (tinfoil.retry_delay)
+@pytest.mark.parametrize("header, waits", [("7", [7.0, 7.0]), ("120", [60.0, 60.0]),
+                                           ("0.5", list(tb.RETRY_DELAYS[:2])),
+                                           ("soon", list(tb.RETRY_DELAYS[:2])), (None, list(tb.RETRY_DELAYS[:2]))])
+def test_429_waits_as_long_as_retry_after_asks_up_to_60s(monkeypatch, sleeps, header, waits):
     server = ehbp.ServerForTests()
     busy = Enclave(server, [b"{}"], status=429, content_type="application/json",
                    extra_headers=[("retry-after", header)] if header else [])
@@ -479,7 +484,7 @@ def test_retry_after_as_an_http_date():
 
     now = 1_800_000_000.0
     assert retry_after_seconds(formatdate(now + 12, usegmt=True), now=now) == pytest.approx(12)
-    assert retry_after_seconds(formatdate(now + 3600, usegmt=True), now=now) == 30.0
+    assert retry_after_seconds(formatdate(now + 3600, usegmt=True), now=now) == 60.0
     assert retry_after_seconds(formatdate(now - 50, usegmt=True), now=now) == 0.0
     assert retry_after_seconds("-4") == 0.0 and retry_after_seconds("nan") is None and retry_after_seconds("") is None
 
@@ -497,4 +502,4 @@ def test_unsealed_402_or_429_is_a_refusal_not_a_verification_failure(monkeypatch
     assert (e.value.kind, e.value.status, e.value.ehbp_authenticated, e.value.body) == (kind, status, False, "")
     assert "without EHBP" in str(e.value)
     assert b.session_active
-    assert e.value.attempts == (1 if status == 402 else len(tb.RATE_LIMIT_DELAYS) + 1)
+    assert e.value.attempts == (1 if status == 402 else len(tb.RETRY_DELAYS) + 1)

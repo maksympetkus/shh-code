@@ -13,6 +13,8 @@ import time
 
 import pytest
 
+from shh_code.escwatch import PROMPT_GRACE
+
 SCRIPT = textwrap.dedent("""
     import sys, time
     from shh_code import cli
@@ -123,7 +125,10 @@ def asked(s, times=1):
     """The permission question is on screen `times` times and the last one is whole, up to its final ': '. Its
     first words are not enough: keys sent before the rest has arrived can reach the Esc watcher, not the
     question."""
-    return s.count("[y]es") == times and s[s.rindex("[y]es"):].rstrip().endswith(":")
+    shown = s.count("[y]es") == times and s[s.rindex("[y]es"):].rstrip().endswith(":")
+    if shown:  # a question reads only keys pressed after it was shown (escwatch.PROMPT_GRACE)
+        time.sleep(PROMPT_GRACE + 0.1)
+    return shown
 
 
 def test_esc_stops_a_streaming_reply_and_the_prompt_works_again(term):

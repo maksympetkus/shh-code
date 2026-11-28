@@ -320,9 +320,17 @@ class Services:
     http: httpx.Client
     now: Callable[[], float]
     dsse: provenance.Dsse = provenance.sigstore_verify_dsse
+    # GitHub's "latest" flag for a repo; for a plain-line model asked only when api.github.com cannot answer
+    # plain_line_release, since Tinfoil's proxy serves this question and not a model's release list
     latest_release: Callable[[str, httpx.Client], provenance.Release] = provenance.latest_release
-    latest_platform: Callable[[httpx.Client], provenance.Release] = (
-        lambda http: provenance.latest_series_release(PLATFORM_REPO, PLATFORM_TAG_PREFIX, PLATFORM_ASSET, http))
+    # the newest release of a plain (suffixless) line, from its release list on api.github.com alone; raises
+    # provenance.GitHubUnavailable when GitHub cannot answer
+    plain_line_release: Callable[[str, str, httpx.Client], provenance.Release] = provenance.plain_line_release
+    # the newest platform-vX.Y.Z release and those below it; told the enclave's platform tag, so the list's later
+    # pages are not read once a page lists it (provenance.latest_series_release)
+    latest_platform: Callable[[httpx.Client, str], provenance.Release] = (
+        lambda http, tag: provenance.latest_series_release(PLATFORM_REPO, PLATFORM_TAG_PREFIX, PLATFORM_ASSET, http,
+                                                           want=tag))
     # every stable release of a given latest one's line, highest first; only asked when the enclave does not run
     # the latest, to see whether its release is still listed or was withdrawn
     line_releases: Callable[[str, str, httpx.Client], list[provenance.Release]] = provenance.line_releases
@@ -548,7 +556,15 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             state["new_line"] = own_line
 
         def lookup() -> provenance.Release:
-            rel = svc.latest_release(spec.repo, svc.http) if not own_line else None
+            rel = None
+            if not own_line:
+                # the line's release list decides its latest release, and the same (cached) reply then lists the
+                # releases below it: one request. Only when GitHub can't answer is the "latest" flag asked, which
+                # Tinfoil's proxy serves, as before
+                try:
+                    rel = svc.plain_line_release(spec.repo, state["tag"], svc.http)
+                except provenance.GitHubUnavailable:
+                    rel = svc.latest_release(spec.repo, svc.http)
             # a "latest" tag in a format we cannot read is refused here, never quietly replaced by the release list
             if rel is None or releasefloor.line(rel.tag) != own_line:
                 # GitHub's one "latest" flag names a single release of the whole repo, possibly another variant's
@@ -639,11 +655,11 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
                 _dict(value, f"platform endorsement {key}[{name!r}]")
         _floors(PLATFORM_REPO, tag, below=state.setdefault("below", {}))
         started, hits = ghcache.clock(), ghcache.hits()
-        rel = svc.latest_platform(svc.http)
+        rel = svc.latest_platform(svc.http, tag)
         if tag not in {rel.tag, *(r.tag for r in rel.series)} and ghcache.hits() != hits:
             # as for the code: cached replies that do not list the enclave's release are read again first
             with ghcache.fresh_since(started):
-                rel = svc.latest_platform(svc.http)
+                rel = svc.latest_platform(svc.http, tag)
         state.setdefault("sources", []).append(rel.source)
         signed = (f"{PLATFORM_REPO}@{tag} signed by GitHub Actions ({PLATFORM_WORKFLOW}, repo ID {PLATFORM_REPO_ID}), "
                   "Rekor-logged")

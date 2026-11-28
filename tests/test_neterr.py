@@ -20,7 +20,9 @@ from shh_code.attestation.sevsnp import SnpError
 def test_reason_is_plain(err, words):
     assert neterr.reason(err) == words
     if not isinstance(err, httpx.ReadError):
-        assert neterr.unreachable("kdsintf.amd.com", err) == f"couldn't reach kdsintf.amd.com: {words}"
+        hint = ("; in an sbx sandbox, allow it on the host with `sbx policy allow network kdsintf.amd.com` "
+                "(docs/network.md lists every host shh-code needs)") if str(err).startswith("403") else ""
+        assert neterr.unreachable("kdsintf.amd.com", err) == f"couldn't reach kdsintf.amd.com: {words}{hint}"
 
 
 def test_reason_looks_through_the_cause():
@@ -50,11 +52,15 @@ def test_attestation_services_name_the_host_not_the_class(monkeypatch):
     svc = tfa.Services(http=http, now=0.0)
     with pytest.raises(SnpError) as e:
         svc.amd_chain("Turin")
-    assert str(e.value) == "couldn't reach AMD KDS (kdsintf.amd.com): blocked by the network or a proxy"
+    assert str(e.value) == ("couldn't reach AMD KDS (kdsintf.amd.com): blocked by the network or a proxy; in an sbx "
+                            "sandbox, allow it on the host with `sbx policy allow network kdsintf.amd.com` "
+                            "(docs/network.md lists every host shh-code needs)")
     with pytest.raises(dcap.DcapError) as e2:
         dcap._phala("00", http)
     assert str(e2.value) == ("couldn't reach the Phala verifier (cloud-api.phala.network): "
-                             "blocked by the network or a proxy")
+                             "blocked by the network or a proxy; in an sbx sandbox, allow it on the host with "
+                             "`sbx policy allow network cloud-api.phala.network` (docs/network.md lists every host "
+                             "shh-code needs)")
 
 
 def test_a_certificate_failure_or_a_broken_connection_is_said_as_such():

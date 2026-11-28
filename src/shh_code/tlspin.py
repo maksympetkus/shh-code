@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import ssl
+import threading
 import urllib.parse
 import urllib.request
 
@@ -22,6 +23,12 @@ from cryptography.hazmat.primitives import serialization
 # Parallel sub-agents each hold a connection for a streamed reply. Every connection passes the pin in
 # its own handshake, so allowing a few at once changes nothing about what is checked.
 MAX_CONNECTIONS = 4
+# An idle connection is closed after this many seconds instead of being kept for the next request. Proxies and
+# NAT gateways drop idle connections, some without telling either end (the sbx sandbox proxy closed an idle
+# tunnel after 90-120 s when measured on 2026-11-25); a connection closed by us costs one new TLS handshake,
+# where one closed silently under us costs a failed send. backends/tinfoil.py resends on a new connection when
+# a pooled one turns out to be dead anyway.
+KEEPALIVE_EXPIRY = 55.0
 
 
 class TlsPinError(Exception):
@@ -99,9 +106,16 @@ class PinnedBackend(httpcore.NetworkBackend):
         self.proxy_host = proxy_host
         self.fingerprint = fingerprint.lower()
         self.pinned_handshakes = 0
+        # TCP connections this client has tried to open (to the host, or to the proxy for a tunnel), counted
+        # before the attempt so one that fails in connect or in the proxy's CONNECT still counts. Unchanged
+        # across a failed request means the request went out on a pooled connection (backends/tinfoil.py)
+        self.connections_opened = 0
+        self._count_lock = threading.Lock()
         self._inner = inner or httpcore.SyncBackend()
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        with self._count_lock:
+            self.connections_opened += 1
         return _PinnedStream(self._inner.connect_tcp(host, port, timeout, local_address, socket_options), self)
 
     def connect_unix_socket(self, path, timeout=None, socket_options=None):  # pragma: no cover
@@ -132,9 +146,10 @@ def pinned_client(host: str, fingerprint: str, *, timeout: httpx.Timeout,
     pool: httpcore.ConnectionPool
     if proxy:
         pool = httpcore.HTTPProxy(proxy_url=proxy, ssl_context=ctx, network_backend=backend,
-                                 max_connections=MAX_CONNECTIONS)
+                                 max_connections=MAX_CONNECTIONS, keepalive_expiry=KEEPALIVE_EXPIRY)
     else:
-        pool = httpcore.ConnectionPool(ssl_context=ctx, network_backend=backend, max_connections=MAX_CONNECTIONS)
+        pool = httpcore.ConnectionPool(ssl_context=ctx, network_backend=backend, max_connections=MAX_CONNECTIONS,
+                                       keepalive_expiry=KEEPALIVE_EXPIRY)
     transport = httpx.HTTPTransport()
     transport._pool.close()
     transport._pool = pool  # httpx exposes no network_backend option; the pool is the supported seam

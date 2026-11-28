@@ -694,11 +694,23 @@ def test_a_407_is_the_proxy_and_its_first_line_is_shown(monkeypatch):
 def test_a_plain_http_403_through_a_proxy_names_the_proxy(monkeypatch):
     _via_proxy(monkeypatch)
     net = Net({"http://e.org/": httpx.Response(403, headers={"content-type": "text/plain"},
-                                               text="Approval required for e.org:80.\n\nmore")})
+                                               text="Forbidden by e.org\n\nmore")})
     with pytest.raises(WebError, match='via proxy proxy.example: the proxy or firewall may have refused it.*'
-                                       '"Approval required for e.org:80."') as e:
+                                       '"Forbidden by e.org"') as e:
         get(net, "http://e.org/", allow_http=True)
     assert e.value.kind == "http status 403"
+    # over plain http the policy body alone proves nothing (a site can write it): without a proxy's own header
+    # it is the site's 403, with one (Via) the proxy's refusal (tests/test_web_blocked.py has the rest)
+    approval = "Approval required for e.org:80.\n\nmore"
+    net = Net({"http://e.org/": httpx.Response(403, headers={"content-type": "text/plain"}, text=approval)})
+    with pytest.raises(WebError, match="may have refused it") as e:
+        get(net, "http://e.org/", allow_http=True)
+    assert e.value.kind == "http status 403" and not hasattr(e.value, "how")
+    net = Net({"http://e.org/": httpx.Response(403, headers={"content-type": "text/plain", "via": "1.1 proxy"},
+                                               text=approval)})
+    with pytest.raises(WebError, match='refused e.org: a network policy.*"Approval required for e.org:80."') as e:
+        get(net, "http://e.org/", allow_http=True)
+    assert e.value.kind == "blocked by network policy" and getattr(e.value, "how", "") == "approval"
     net = Net({"https://e.org/": httpx.Response(500)})
     with pytest.raises(WebError, match=r"^HTTP 500 from e\.org via proxy proxy\.example$"):
         get(net, "https://e.org/")

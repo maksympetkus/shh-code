@@ -270,12 +270,26 @@ class Out:
         pass
 
 
+class Pressed(Out):
+    """The user presses `keys` once the question is on screen and they have had time to read it (after the
+    watcher's grace period): keys typed before that never answer it (see test_msgqueue.py)."""
+
+    def __init__(self, fd, keys, delay=0.08):
+        super().__init__()
+        self.fd, self.keys, self.delay = fd, keys, delay
+
+    def write(self, s):
+        if not self.text:
+            threading.Timer(self.delay, os.write, (self.fd, self.keys)).start()
+        super().write(s)
+
+
 @pytest.mark.parametrize("keys,answer", [(b"y\r", "y"), (b"\x1b[Ayes\n", "yes"), (b"ab\x7f\x7fn\r", "n"),
                                          (b"\x1b", "n"), (b"y\x1b", "n"), (b"zz\x15a\r", "a")])
 def test_ask_reads_key_by_key_and_esc_is_no(pipe, keys, answer):
     w, t = make(pipe)
-    os.write(pipe[1], keys)
-    out = Out()
+    w.grace = 0.03
+    out = Pressed(pipe[1], keys)
     assert w.ask("Allow? ", out=out) == answer
     assert out.text.startswith("Allow? ") and out.text.endswith("\n")
     assert t.cooked()  # put back as it was
@@ -283,9 +297,9 @@ def test_ask_reads_key_by_key_and_esc_is_no(pipe, keys, answer):
 
 def test_ask_ctrl_d_on_an_empty_answer_is_eof(pipe):
     w, t = make(pipe)
-    os.write(pipe[1], b"\x04")
+    w.grace = 0.03
     with pytest.raises(EOFError):
-        w.ask("Allow? ", out=Out())
+        w.ask("Allow? ", out=Pressed(pipe[1], b"\x04"))
     assert t.cooked()
 
 
@@ -293,15 +307,11 @@ def test_permissions_use_ask_on_the_real_prompt_and_esc_denies(pipe, monkeypatch
     w, t = make(pipe)
     asked = []
 
-    class Shown(Out):  # the user presses Esc once the question is on screen, when the watcher has let go
-        def write(self, s):
-            if not self.text:
-                os.write(pipe[1], b"\x1b")
-            super().write(s)
+    w.grace = 0.03
 
-    def ask(q, out=None):
+    def ask(q, out=None):  # the user presses Esc once the question is on screen, when the watcher has let go
         asked.append(w.active)
-        return EscWatcher.ask(w, q, out=Shown())
+        return EscWatcher.ask(w, q, out=Pressed(pipe[1], b"\x1b"))
 
     monkeypatch.setattr(w, "ask", ask)
     escwatch.install(w)
@@ -423,12 +433,23 @@ def test_prefill_through_the_pre_input_hook(monkeypatch):
 
     monkeypatch.setattr("builtins.input", fake_input)
     assert lineinput.set_prefill("typed ahead")
-    assert lineinput.prompt_input("› ") == "typed ahead"
+    assert lineinput.main_input("› ") == "typed ahead"
     assert hooks[-1] is None  # the hook removes itself
-    assert lineinput.prompt_input.__module__  # and the next prompt starts empty
     inserted.clear()
     monkeypatch.setattr("builtins.input", lambda prompt="": "".join(inserted))
-    assert lineinput.prompt_input("› ") == ""
+    assert lineinput.main_input("› ") == ""  # and the next prompt starts empty
+
+
+def test_a_question_never_takes_the_main_prompts_prefill(monkeypatch):
+    hooks, inserted = [], []
+    rl = SimpleNamespace(set_pre_input_hook=hooks.append, insert_text=inserted.append, redisplay=lambda: None)
+    monkeypatch.setitem(__import__("sys").modules, "readline", rl)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "".join(inserted))
+    assert lineinput.set_prefill("y")
+    assert lineinput.prompt_input("Resume it? [y/N] ") == "" and hooks == []  # type-ahead is not an answer
+    hooks.append(None)
+    monkeypatch.setattr("builtins.input", lambda prompt="": (hooks[-1] and hooks[-1]()) or "".join(inserted))
+    assert lineinput.main_input("› ") == "y"  # still there for the main prompt
 
 
 def test_prefill_impossible_without_readline_hooks(monkeypatch):

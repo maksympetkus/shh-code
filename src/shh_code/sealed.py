@@ -58,6 +58,7 @@ REFUSED_COMMANDS: dict[str, str] = {
     "/voice": "voice is off (no model downloads, no audio devices)",
     "/replay": "voice is off (no model downloads, no audio devices)",
     "/web": "there are no web tools in this run",
+    "!": "a command you run yourself is not sandboxed and could reach the network or write to disk",
 }
 # commands that work as usual under --sealed, with why that is safe
 ALLOWED_COMMANDS: dict[str, str] = {
@@ -69,6 +70,7 @@ ALLOWED_COMMANDS: dict[str, str] = {
     "/audit": "this run's records, from memory",
     "/usage": "from memory",
     "/todos": "from memory",
+    "/plan": "from memory (the same as /todos)",
     "/model": "attests the new model's enclave (allowed hosts only); never saved as the default",
     "/effort": "never saved as the default",
     "/attest": "allowed hosts only",
@@ -84,7 +86,7 @@ ALLOWED_COMMANDS: dict[str, str] = {
 
 def command_refusal(text: str) -> str:
     """The message for a REPL line --sealed refuses ("" if it is allowed)."""
-    word = "#" if text.startswith("#") else text.split(" ", 1)[0]
+    word = text[0] if text.startswith(("#", "!")) else text.split(" ", 1)[0]
     why = REFUSED_COMMANDS.get(word)
     if why is None:
         return ""

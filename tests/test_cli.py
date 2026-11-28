@@ -136,9 +136,9 @@ def test_max_turns_stops_main_agent(install, capsys):
 
 
 def test_subagent_max_turns_stops_sub_agent(install):
-    # main: one Agent call; sub-agent: two Glob rounds, then stopped; main: final answer
+    # main: one Agent call; sub-agent: two Glob rounds, then stopped and asked for its report; main: final answer
     backend = StubBackend([_call("Agent", description="look", prompt="look around"),
-                           _call("Glob", pattern="*"), _call("Glob", pattern="*"), "main done"])
+                           _call("Glob", pattern="*"), _call("Glob", pattern="*"), "nothing found yet", "main done"])
     install(backend)
     assert cli.main(["-p", "go", "--subagent-max-turns", "2", "--yes"]) == cli.EXIT_OK
     assert backend.replies == []

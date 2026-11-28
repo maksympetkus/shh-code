@@ -24,7 +24,15 @@ import httpx
 
 from .. import jsondepth
 from .htmltext import clean_untrusted
-from .localfetch import USER_AGENT, decode_text, policy_refusal, proxy_refused, read_capped, read_limited
+from .localfetch import (
+    USER_AGENT,
+    decode_text,
+    policy_refusal,
+    proxy_refused,
+    read_capped,
+    read_limited,
+    request_cut,
+)
 from .types import SearchHit, WebBlocked, WebError
 
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
@@ -101,6 +109,9 @@ def _get(http: httpx.Client, url, *, params: dict, headers: dict, provider: str,
     except httpx.ProxyError as e:
         raise proxy_refused(url, e) from None
     except (httpx.HTTPError, httpx.StreamError, httpx.InvalidURL) as e:
+        cut = request_cut(url, e) if isinstance(e, httpx.HTTPError) else None
+        if cut is not None:  # refused or reset: maybe a firewall (webtools offers a retry)
+            raise cut from None
         raise WebError(f"network error talking to {provider} ({type(e).__name__})", kind="network error") from None
     try:
         data = jsondepth.loads(body)
@@ -291,6 +302,9 @@ def _duckduckgo(http: httpx.Client, query: str, n: int, *,
     except httpx.ProxyError as e:
         raise proxy_refused(DDG_URL, e) from None
     except (httpx.HTTPError, httpx.StreamError) as e:
+        cut = request_cut(DDG_URL, e) if isinstance(e, httpx.HTTPError) else None
+        if cut is not None:
+            raise cut from None
         raise WebError(f"network error talking to {DDG_NAME} ({type(e).__name__})", kind="network error") from None
     return _ddg_parse(decode_text(body[:DDG_MAX_BYTES], charset), n)
 

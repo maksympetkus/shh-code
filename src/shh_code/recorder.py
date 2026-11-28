@@ -245,7 +245,7 @@ class SessionRecorder:
         messages = loaded.messages if loaded is not None else []
         self._saved = 1 + len(messages)  # history index of the first message not saved yet (0 is the system prompt)
         self._last_content = messages[-1].get("content") if messages else None
-        self._todos = loaded.todos if loaded is not None else None
+        self._todos = _todo_state(loaded) if loaded is not None else None
         self.failed = False
         # records to write once the file exists: audits of turns that ended without a reply, model switches,
         # and ("compaction", info) for a compaction, whose record is built from the history at that point
@@ -313,10 +313,10 @@ class SessionRecorder:
                 self._append({"type": "subagent_summary", **r})
             self._append({**self._usage_record(agent), "turn": audit["turn"]})
             self._append(audit)
-            todos = agent.todos.items()
-            if todos != (self._todos or []):
-                self._append({"type": "todos", "todos": todos})
-                self._todos = todos
+            items, now = agent.todos.items(), getattr(agent.todos, "now", "")  # the list and its "now" note
+            if (items, now) != self._todos:
+                self._append({"type": "todos", "todos": items, **({"now": now} if now else {})})
+                self._todos = (items, now)
         except (SessionError, OSError) as e:
             self.failed = True
             self.ui.warn(self._saving_off(e))
@@ -495,3 +495,15 @@ def _verified_now(agent) -> dict:
 
 def project_root() -> str:
     return os.path.realpath(os.getcwd())
+
+
+def _todo_state(loaded) -> tuple | None:
+    """The saved todo list as (items, now), cleaned as TodoList keeps it (what the next save compares with)."""
+    from .safetools import TodoList
+
+    todos = TodoList()
+    try:
+        todos.replace(loaded.todos or [], getattr(loaded, "todos_now", None))
+    except Exception:  # noqa: BLE001 - a list that no longer validates is written again on the next change
+        return None
+    return todos.items(), todos.now

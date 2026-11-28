@@ -58,6 +58,32 @@ Such environments often have no working DNS of their own, so every new site a lo
 
 A host the proxy or firewall blocks now reads "the proxy or firewall refused <host>: a network policy, not shh", so a refusal by policy is not mistaken for a fault in shh-code or in the site.
 
+### When a local fetch or search is blocked
+
+shh recognises an sbx sandbox's refusal by the proxy's answer: an HTTP 403 whose body starts `Blocked by network policy: domain <host>` (with `origin:` and `detail:` lines, and `rule:` for an explicit deny rule), or `Approval required for <host>:<port>.` when the sandbox asks for approvals. It counts only on an answer the proxy itself gave, over its own certificate, so a site cannot dress its own 403 up as one. Over plain http a site can write any body, so there it counts only when the answer also carries a proxy's own header (`Via`, `X-Squid-Error` or `Proxy-Agent`); the sbx proxy sends none, so a plain-http request it refuses shows as an HTTP 403 the firewall may have given, without the allow prompt. A proxy that refuses the `CONNECT` with 403 counts too, as does a 403 over a certificate a proxy or firewall issued. Without a proxy, a connection refused or reset by the host is treated as a possible firewall.
+
+In the REPL, the main agent stops and asks:
+
+```
+WebFetch: the sandbox firewall blocked example.net (network policy), so nothing was read.
+  origin: local policy
+  detail: no matching allow rule — blocked by default deny policy
+  To allow it, run this on the host (outside the sandbox): sbx policy allow network example.net
+  Then retry, and the fetch is asked about and run again from the start.
+Retry? [r]etry (after allowing it) / [s]kip this fetch / skip [a]ll blocked fetches this turn:
+```
+
+Run the command on the host machine (your Mac, not inside the sandbox), then answer `r`. A retry runs the whole call again: the question about fetching the page is asked again (unless you answered "always" for it earlier), the guard runs again, and nothing is let through because of the retry itself. `s` (or Enter, or Esc) skips this one; `a` skips every blocked request of the same tool for the rest of the turn without asking (skipping all blocked fetches still asks about a blocked search, and the other way round). After five retries of one call it ends as skipped, without asking again. Either way the model is told the host and the command, so it can pass them on, and is told not to try another route.
+
+The other wordings:
+
+- an approval request: `the sandbox firewall is holding example.net until it is approved`, with `sbx policy approval ls` (only when the proxy named exactly that command) and `sbx policy allow network example.net`;
+- an origin of `corporate policy` or `system policy`: `example.net is blocked by your organisation's network policy`, with the origin and detail and a pointer to your IT team; no sbx command, since sbx cannot override it;
+- a refused `CONNECT` with no explanation: `a proxy or firewall refused example.net (a network policy, not shh)`, and the sbx command for the case that it is a sandbox;
+- a firewall that is not a proxy: `couldn't reach example.net (connection reset); if a firewall blocks it, allow it and retry`.
+
+With `-p`, and in a sub-agent, nothing waits for an answer. The block is shown once per host and turn (a sub-agent's line carries its label), and the model gets the same host and command as text, so they end up in the reply you read. The enclave hosts are different: an attestation or inference host that is blocked stays a hard stop with its usual wording, which now ends with the `sbx policy allow network <host>` hint when the proxy refused the tunnel; the table above lists those hosts.
+
 In a sandbox, local search with the public SearXNG pool stops at the first instance the firewall refuses and names it, rather than trying more random hosts. Allow that one host (`sbx policy allow network <host>`), run `/web searxng retry`, and once a search works `/web searxng keep` saves it so later sessions don't need a new exception. Even without `keep`, an instance that answered is preferred next time unless `web.searxng_rotate` is true. `searx.space` has to be allowed as well, for the instance list.
 
 If the project folder sits on a file system that ignores case (on Linux, typically a folder shared from a Mac), key files such as `TINFOIL_API_KEY` in the project root make sandboxed Bash refuse to run: bubblewrap can only hide the exact name there, so a command could read the key under another spelling. Move the key files out of the project, for example into `~/.shh/keys` (see [API keys](files-and-keys.md#api-keys)).
