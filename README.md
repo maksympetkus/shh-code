@@ -24,7 +24,7 @@ Where your prompts go, from least private to most private:
 | High | **shh-code**: attested, end-to-end encrypted inference in a TEE | The provider can't read your prompts; you trust the hardware vendors, the attestation and the enclave's published code. |
 | Highest | Local inference on your own hardware | Nothing leaves your machine, but it costs hardware up front and runs smaller models. |
 
-- Every session starts with remote attestation of the model's enclave (AMD SEV-SNP or Intel TDX, with NVIDIA GPUs checked to run in NVIDIA's single- or multi-GPU confidential-computing mode (SPT/MPT); the protected-PCIe mode is refused) against a fresh nonce. The enclave must run a Sigstore-signed release of the model's own source repository that the provider still lists, and that isn't older than releases already seen.
+- Every session starts with remote attestation of the model's enclave (AMD SEV-SNP or Intel TDX, with NVIDIA GPUs checked to run in NVIDIA's single- or multi-GPU confidential-computing mode (SPT/MPT); the protected-PCIe mode is refused) against a fresh nonce. The enclave must run a Sigstore-signed release of the model's own source repository that the provider still lists, and that isn't older than releases already seen. On Tinfoil's newer config-registry layout it must instead run a config endorsed by Tinfoil's pinned registry key and logged in Rekor, whose runtime and containers are Sigstore-signed builds from Tinfoil's GitHub, at a revision no older than one already seen ([details](docs/attestation.md#tinfoils-config-registry-layout)).
 - Each request is encrypted to a key the attestation vouches for (EHBP, built on HPKE) and travels over a TLS connection pinned to the attested certificate. Nothing in between, Tinfoil's own servers included, can read it.
 - Every byte of every reply must be authenticated under keys bound to that attestation. A reply that fails is discarded, and none of the tool calls in it run.
 - shh-code connects straight to the enclave serving the model, never through Tinfoil's router.
@@ -35,6 +35,8 @@ Where your prompts go, from least private to most private:
 
 - Sub-agents take on a search or a side task in their own context and report back ([sub-agents](docs/usage.md#sub-agents)).
 - The model can ask for several independent tool calls in one reply, such as reads and searches, and the ones that need no permission run in parallel, up to 8 at a time, so a task takes fewer turns and costs less. MultiEdit likewise makes several edits to one file in a single call.
+- On a longer task the model keeps a todo list: the status line shows the step in hand and what comes next, and a short checklist prints whenever the list changes (`/todos` or `/plan` shows it) ([the todo list](docs/usage.md#following-a-long-turn-the-todo-list)).
+- During a long turn the model can add a few words on what a tool call is for, shown dim above the call, and when your answer would change what it does it can stop and ask you, with choices if it has them; without a terminal it is told to decide and say what it assumed ([updates and questions](docs/usage.md#updates-and-questions-from-the-model)).
 - Project instructions come from `AGENTS.md`, `SHH.md` and `SHH.local.md`, whichever exist, read in that order: yours in `~/.shh` first, then each directory from the project root down to the current one, each file followed by its copy in `.shh/` if there is one. All of them apply, and where they conflict the later file wins ([project instructions](docs/usage.md#project-instructions-agentsmd-shhmd-shhlocalmd)).
 - Memory keeps notes across sessions, for one project or for all of them ([memory](docs/sessions-and-memory.md#memory)).
 - Sessions are saved encrypted, and `-c` or `-r` picks one up where you left it ([sessions](docs/sessions-and-memory.md#sessions)).
@@ -42,9 +44,10 @@ Where your prompts go, from least private to most private:
 - Bash commands run in an OS sandbox, bubblewrap on Linux and Seatbelt on macOS, which keeps your keys out of reach and git directories and instruction files read-only ([the Bash sandbox](docs/sandbox.md#the-bash-sandbox)).
 - Edits, commands, memory writes and web calls ask you first, with a preview of exactly what will happen ([permissions](docs/sandbox.md#permissions)).
 - Auto mode (`--auto`, or `/auto on` mid-session) lets file edits, memory writes and sandboxed Bash run without asking, while commands outside the sandbox or with network, files elsewhere, instruction and start-up files, `.git` and every web call are still put to you ([permissions](docs/sandbox.md#auto-mode)).
+- You can keep typing while the agent works. Enter queues a message, and whatever is queued goes to the model as one message at the next pause between tool calls; keys typed ahead never answer an approval ([typing while the agent works](docs/usage.md#typing-while-the-agent-works)).
 - Web search and fetch go through an attested enclave or from your own machine, and every query is shown to you first ([web access](docs/web.md)).
 - `/model` lists the models and switches to another one after attesting it ([models](docs/models-and-costs.md#the-models)).
-- The status line and `/usage` show tokens, context use and the estimated cost of the session ([cost](docs/models-and-costs.md#cost)).
+- The status line and `/usage` show tokens, context use and the estimated cost of the session ([cost](docs/models-and-costs.md#cost)). When a conversation grows long, it is compacted into a summary that keeps the work in progress: a working-state section, a list of the files touched that shh builds itself, and your instruction files read again from disk and kept word for word ([compaction](docs/usage.md#compaction)).
 - `-p` runs a single prompt for scripts and pipes, with JSON output if you want it ([scripting](docs/usage.md#scripting-with--p)).
 - Voice mode adds push-to-talk, with speech recognition and synthesis that stay on your machine (experimental, may be unstable) ([voice](docs/voice.md)).
 
@@ -96,7 +99,7 @@ shh-code talks to a short, fixed list of hosts. If you run it in a sandbox or be
 |---|---|---|---|
 | inference | `*.tinfoil.containers.tinfoil.dev` (one set of hosts per model) | always | no enclave reachable: shh exits before sending anything |
 | list of a model's enclave hosts | `router-0.tinfoil.sh`, `inference.tinfoil.sh` | recommended | only the few hosts built into shh are tried |
-| attestation, CPU | `kdsintf.amd.com` (AMD SEV-SNP), `cloud-api.phala.network` (Intel TDX collateral) | for models on that platform | attestation fails, the model is refused |
+| attestation, CPU | `kdsintf.amd.com` (AMD SEV-SNP); `api.trustedservices.intel.com` and `certificates.trustedservices.intel.com` (Intel TDX collateral, straight from Intel) | for models on that platform | TDX models fail attestation and are refused; AMD models are unaffected (and the other way round for AMD's host) |
 | attestation, GPU | `nras.attestation.nvidia.com` | always | attestation fails |
 | code provenance | `api.github.com` (or Tinfoil's fallback `github-proxy.tinfoil.sh`), `tuf-repo-cdn.sigstore.dev` | always | attestation fails |
 | web search | `websearch.tinfoil.sh` | for web tools | search errors; a fetch offers the local fallback |
@@ -104,10 +107,12 @@ shh-code talks to a short, fixed list of hosts. If you run it in a sandbox or be
 | voice models (first use) | `github.com`, `release-assets.githubusercontent.com` (Kokoro); `huggingface.co`, `*.hf.co` (whisper, Piper) | for voice | voice stays off, the session carries on as text |
 | price check | `api.tinfoil.sh` | `shh-code prices --check` only | the check says it couldn't read the list |
 
+Without a token, GitHub allows 60 requests an hour per network address, shared with everything else on it, sandboxes included. Setting `GITHUB_TOKEN` to a fine-grained token with no permissions raises that to 5,000 ([GitHub's rate limit](docs/attestation.md#githubs-rate-limit)).
+
 Everything except voice, local web access and the price check, as one line:
 
 ```
-*.tinfoil.containers.tinfoil.dev,router-0.tinfoil.sh,inference.tinfoil.sh,api.github.com,github-proxy.tinfoil.sh,tuf-repo-cdn.sigstore.dev,kdsintf.amd.com,cloud-api.phala.network,nras.attestation.nvidia.com,websearch.tinfoil.sh
+*.tinfoil.containers.tinfoil.dev,router-0.tinfoil.sh,inference.tinfoil.sh,api.github.com,github-proxy.tinfoil.sh,tuf-repo-cdn.sigstore.dev,kdsintf.amd.com,api.trustedservices.intel.com,certificates.trustedservices.intel.com,nras.attestation.nvidia.com,websearch.tinfoil.sh
 ```
 
 The enclave connections are pinned to the attested key, so a proxy that inspects TLS has to leave those hosts alone; a plain `CONNECT` proxy is fine. [docs/network.md](docs/network.md) has the details, including DNS inside sandboxes (`web.proxy_dns`).
@@ -136,6 +141,7 @@ The REPL commands you'll use most:
 | `/model [NAME]` | list the models, or attest another one and switch to it |
 | `/effort low\|medium\|high\|off` | how hard the model thinks |
 | `/compact` | replace the conversation so far with a summary |
+| `/todos`, `/plan` | show the todo lists of the agent and its sub-agents |
 | `/resume`, `/clear` | pick up a saved session, or start a new one |
 | `/usage` | tokens, context and estimated cost |
 | `/attest` | attest the enclave again now and show every check |
@@ -225,7 +231,7 @@ These are things we would like shh-code to do, and contributions toward any of t
 - support for more than one provider, for choice and for resilience;
 - models that run locally;
 - a mobile version;
-- managing the context size, so the cost of each turn doesn't keep climbing as a conversation grows;
+- managing the context size better, so the cost of each turn doesn't keep climbing as a conversation grows until compaction steps in;
 - a way to review Tinfoil's new code releases before shh-code accepts them;
 - locking saved sessions and memories behind something you have or know by default. They are already encrypted, but unless you set a passphrase (`shh-code sessions --set-passphrase`) the key sits in a file in your home folder. We'd like them unlocked by a password by default, a passkey, or hardware-backed storage such as the Secure Enclave or a TPM (through the OS keychain, say), so that a copy of your home folder isn't enough to read them.
 

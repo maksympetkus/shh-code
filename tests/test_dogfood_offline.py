@@ -142,8 +142,12 @@ class Term:
                 return
 
     def at_prompt(self) -> bool:
-        rows = self.rows()
-        return bool(rows) and rows[-1] == "›"
+        """The idle prompt: "›" on the last row with a blank row above it. The input row drawn while a turn runs
+        looks the same but always has the status line or a queued row right above it (msgqueue.live_lines)."""
+        rows = [r.rstrip() for r in self.screen.display]
+        while rows and not rows[-1]:
+            rows.pop()
+        return bool(rows) and rows[-1] == "›" and (len(rows) < 2 or not rows[-2])
 
     def prompt(self, timeout=20.0) -> None:
         self.wait(lambda s: self.at_prompt(), timeout, "the prompt")
@@ -579,10 +583,12 @@ def s_typing_while_busy(root: Root):
         t.wait("● Bash(command='sleep 3')")
         t.settle(0.3)
         t.send("please also zebra\r")
-        t.wait("queued · 1: please also zebra", timeout=5)
+        t.wait(lambda s: t.rows()[-2:] == ["  queued › please also zebra", "›"], 5, "the queued row")
         t.wait("SAW-QUEUED-ZEBRA", timeout=15)  # the model got it after the round, in the same turn
         t.prompt()
-        check(t.has("[Sent while you were working]"), "the delivered message is shown as the user's", t.text())
+        check(sum(r.strip() == "› please also zebra" for r in t.rows()) == 1
+              and not t.has("[Sent while you were working]") and not t.has("  queued ›"),
+              "the delivered message is shown once as the user's, as typed", t.text())
 
         pwned = root.proj / "pwned.txt"
         t.send(calls(("Bash", {"command": "sleep 2"}), ("Write", {"path": "pwned.txt", "content": "x\n"})) + "\r")

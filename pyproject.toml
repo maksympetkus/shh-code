@@ -31,10 +31,15 @@ dependencies = [
     "httpx>=0.27",
     "cryptography>=42",
     "pycryptodome>=3.20",
-    "dcap-qvl>=0.6.5",
+    # exactly the version dcap.py was measured against; dcap.py refuses any other at run time as well
+    "dcap-qvl==0.7.0",
     "httpcore>=1.0",
     "pyhpke>=0.6",
-    "sigstore>=4.5,<5",
+    # exactly the versions configlayout.py was checked against: it uses sigstore internals and imports
+    # sigstore-models and rfc3161-client directly; configlayout.require_sigstore_stack refuses others at run time
+    "sigstore==4.5.0",
+    "sigstore-models==0.0.6",
+    "rfc3161-client==1.0.9",
     "rich>=13.7",
     # the Write/Edit previews' syntax colours (preview.py); rich depends on it too, so nothing new is installed
     "pygments>=2.13",

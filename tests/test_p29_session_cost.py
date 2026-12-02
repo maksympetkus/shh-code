@@ -78,7 +78,7 @@ def test_resume_by_id_turn_line_shows_the_whole_session_and_the_turn_alone(env, 
     assert dollars(first, "session (incl. resumed) ") == pytest.approx(before + t1, abs=1e-3)
     assert dollars(second, "session (incl. resumed) ") == pytest.approx(before + t1 + t2, abs=1e-3)
     table = out[out.index("last turn"):]
-    assert re.search(r"^ earlier runs\s+4\.5K\s+163", table, re.M)  # the earlier tokens, without a last turn (the system prompt sets the 4.5K)
+    assert re.search(r"^ earlier runs\s+4\.8K\s+163", table, re.M)  # the earlier tokens, without a last turn (the system prompt sets the 4.8K)
     assert "this session in all (earlier runs $" in table and ", this run $" in table
     assert "comes from the session's saved usage records" in table
     assert saved_usd(f.stem) == pytest.approx(before + t1 + t2, abs=1e-3)
@@ -91,7 +91,7 @@ def test_usage_right_after_a_resume_shows_the_earlier_runs(env, capsys):
     assert env.run("-c", lines=["/usage", "/exit"], interactive=True) == 0
     out = capsys.readouterr().out
     assert "No requests yet." not in out
-    assert "(earlier runs $0.0049, this run nothing yet)" in out  # estimated from the prompt length
+    assert "(earlier runs $0.0052, this run nothing yet)" in out  # estimated from the prompt length
 
 
 # ------------------------------------------------------------------ /resume, /clear, /mode

@@ -134,7 +134,8 @@ def _tuf_network_failure(e: BaseException) -> bool:
 TUF_PREFIX = "shh-code-tuf-"  # + the owning process id + "-" + random, as sandbox.CACHE_PREFIX
 _tuf_lock = threading.Lock()
 _ephemeral: tempfile.TemporaryDirectory | None = None
-_verifiers: dict[str | None, object] = {}  # one refreshed production Verifier per trust-root location
+# one refreshed production (trusted root, Verifier) per trust-root location
+_verifiers: dict[str | None, tuple[object, object]] = {}
 
 
 def ephemeral_trust_dir() -> str:
@@ -159,16 +160,24 @@ def cleanup_ephemeral_trust_dir() -> None:
             _ephemeral = None
 
 
-def _production_verifier(tuf_dir: str | None):
-    """Sigstore's production Verifier, its trust root refreshed once per run (with retries on network
-    failures). With tuf_dir, sigstore's TUF metadata and targets go there and nowhere else."""
+def _production_trust() -> tuple[object, object]:
+    """(trusted root, Verifier) for Sigstore's production instance, through sigstore's public API: one TUF
+    refresh of the client trust config, its trusted root, and a Verifier built on that same root."""
+    from sigstore.models import ClientTrustConfig
     from sigstore.verify import Verifier
 
+    root = ClientTrustConfig.production().trusted_root
+    return root, Verifier(trusted_root=root)
+
+
+def _production(tuf_dir: str | None) -> tuple[object, object]:
+    """Sigstore's production (trusted root, Verifier), the trust root refreshed once per run (with retries on
+    network failures). With tuf_dir, sigstore's TUF metadata and targets go there and nowhere else."""
     with _tuf_lock:
         if tuf_dir in _verifiers:
             return _verifiers[tuf_dir]
         if tuf_dir is None:
-            v = netretry.retry_call(Verifier.production, _tuf_network_failure)
+            v = netretry.retry_call(_production_trust, _tuf_network_failure)
         else:
             from sigstore._internal import tuf as sigstore_tuf
 
@@ -185,23 +194,39 @@ def _production_verifier(tuf_dir: str | None):
 
             sigstore_tuf._get_dirs = dirs
             try:
-                v = netretry.retry_call(Verifier.production, _tuf_network_failure)
+                v = netretry.retry_call(_production_trust, _tuf_network_failure)
             finally:
                 sigstore_tuf._get_dirs = original
         _verifiers[tuf_dir] = v
         return v
 
 
+def _production_verifier(tuf_dir: str | None):
+    """Sigstore's production Verifier (see _production)."""
+    return _production(tuf_dir)[1]
+
+
+def sigstore_trusted_root(tuf_dir: str | None = None):
+    """Sigstore's production trusted root (Fulcio, the Rekor logs, the timestamp authorities), from the same
+    TUF refresh as the verifier; the config-registry layout checks its Rekor v2 entries and timestamps with it."""
+    return _production(tuf_dir)[0]
+
+
 def sigstore_verify_dsse(bundle: dict, repo: str, tag: str, *, tuf_dir: str | None = None
                          ) -> tuple[str, bytes, object]:
     """Real Sigstore verification. Returns (payload type, payload, signing certificate)."""
+    return verify_dsse_with(_production_verifier(tuf_dir), bundle, repo, tag)
+
+
+def verify_dsse_with(verifier, bundle: dict, repo: str, tag: str) -> tuple[str, bytes, object]:
+    """Sigstore verification of a GitHub Actions DSSE bundle by `verifier` (a sigstore Verifier)."""
     from sigstore.models import Bundle
 
     if "x509CertificateChain" in (bundle.get("verificationMaterial") or {}):
         raise ProvenanceError("legacy Sigstore bundle layout (certificate chain) is not accepted")
     try:
         b = Bundle.from_json(json.dumps(bundle))
-        payload_type, payload = _production_verifier(tuf_dir).verify_dsse(b, identity_policy(repo, tag))
+        payload_type, payload = verifier.verify_dsse(b, identity_policy(repo, tag))
     except ProvenanceError:
         raise
     except Exception as e:  # noqa: BLE001 - sigstore raises a range of error types

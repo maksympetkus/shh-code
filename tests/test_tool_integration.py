@@ -36,7 +36,7 @@ def check_schema(node, where):
 
 def test_registry_and_gating():
     assert list(BASE_TOOLS) == [*TOOLS, *SAFE_TOOLS]
-    assert list(PARENT_TOOLS)[-2:] == ["Agent", "AgentResult"]
+    assert list(PARENT_TOOLS)[-3:] == ["Agent", "AgentResult", "AskUser"]
     assert GATED_TOOLS == {"Write", "Edit", "Bash", "MultiEdit", "MemoryWrite", "MemoryUpdate", "MemoryDelete",
                            "WebSearch", "WebFetch"}
 

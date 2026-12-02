@@ -15,6 +15,7 @@ import stat
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -386,6 +387,8 @@ class BashRun:
     # caller owns the warning: it is not added to the text (see Agent._protected_report). Without it (a direct
     # run_tool call) the warning is added to the result, and a Ctrl-C raises ProtectedChangeInterrupt.
     on_protected: Callable[[list, str, bool], None] | None = field(default=None, compare=False)
+    # the agent's SecretWordMemory: a word refused again within its last few Bash calls gets a plainer error
+    secret_words: Any = field(default=None, compare=False)
 
 
 def bash_flags(args: dict) -> tuple[bool, bool]:
@@ -612,17 +615,16 @@ def bash_tool(args: dict, cwd: Path) -> str:
     timeout = _arg(args, "timeout", int, DEFAULT_BASH_TIMEOUT, coerce_int=True)
     timeout = max(1, min(timeout, MAX_BASH_TIMEOUT))
     bash_flags(args)
-    if _API_KEY_WORD.search(command) or _names_private_dir(command):
-        raise ToolError("commands that mention an *_API_KEY file or variable, the cache secret, or shh-code's "
-                        "home directory ~/.shh or $SHH_HOME (session key, salt and "
-                        "saved sessions) are refused; "
-                        "the tools never read, copy or print API keys or secrets")
+    access = scope.current()
+    run = access.bash if access is not None and access.bash is not None else BashRun()
+    match = secret_word_match(command, sandboxed=run.sandboxed)
+    again = run.secret_words.note(match and match.key) if run.secret_words is not None else False
+    if match is not None:
+        raise ToolError(secret_word_refusal(match, again=again))
     if _reads_process_environment(command):
         raise ToolError("commands that read a process environment (/proc/<pid>/environ, `ps e`, `ps eww`) are "
                         "refused: shh-code's own environment block can still hold API keys and the session "
                         "passphrase it was started with")
-    access = scope.current()
-    run = access.bash if access is not None and access.bash is not None else BashRun()
     # API keys, tokens, passwords, the session passphrase and other secrets (keyfile.SECRET_ENV_PATTERNS) are
     # left out of the shell's environment (the parent's /proc/<pid>/environ still holds them; see
     # _reads_process_environment)
@@ -1001,6 +1003,195 @@ def _names_private_dir(command: str) -> bool:
     return any(_normalize_command(d) in command for d in _private_dirs())
 
 
+# Where a refused word sits in a Bash command, for the refusal message (SecretWordMatch.where)
+IN_COMMENT = "a comment line"
+IN_HEREDOC = "heredoc text being written"
+IN_HEREDOC_SCRIPT = "a heredoc that runs as a script"
+IN_ECHO = "echo or printf text"
+IN_COMMAND = "the command itself"
+_HEREDOC_OP = re.compile(r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\?([A-Za-z0-9_.-]+))")
+# what makes a heredoc a script rather than text: its body is run, so it is checked like the command itself
+_SCRIPT_RUNNERS = {"bash", "sh", "zsh", "dash", "ksh", "fish", "eval", "source", ".", "python", "python3", "perl",
+                   "ruby", "node", "osascript", "xargs"}
+_COMMENT_START = " \t;&|()<>"  # a # after one of these (or at the start) starts a comment
+
+
+@dataclass(frozen=True)
+class SecretWordMatch:
+    word: str  # the refused text as the command has it, cut short (shown escaped)
+    where: str  # IN_COMMENT, IN_HEREDOC, IN_HEREDOC_SCRIPT, IN_ECHO or IN_COMMAND
+
+    @property
+    def key(self) -> str:
+        """The word for telling a repeat apart from a new word: API_KEY, api-key and ApiKey are one."""
+        return re.sub(r"[-_]", "", self.word.lower())
+
+
+def _first_word(segment: str) -> str:
+    words = segment.split()
+    while words and (words[0] in _PS_WRAPPERS or words[0].startswith("-") or "=" in words[0]):
+        words.pop(0)
+    return os.path.basename(words[0]) if words else ""
+
+
+def _line_kinds(command: str) -> list[tuple[str, bool]]:
+    """Each line of `command` as ("comment" | "heredoc" | "code", runs_as_script). A line is a comment only when
+    it starts outside every quote, heredoc body and backslash continuation and its first non-blank character is
+    #; a #! first line is not taken for one. A heredoc body runs to its delimiter line (to the end when the
+    delimiter is never found or cannot be read: everything after an unreadable << counts as code). Errs towards
+    "code", which is checked in full."""
+    kinds: list[tuple[str, bool]] = []
+    state: str | None = None  # an open ', ", $' or ` quote carried over from the line before
+    continued = False  # the line before ended in a backslash outside quotes
+    pending: list[tuple[str, bool, bool]] = []  # heredocs opened on the current line: (delimiter, <<-, script)
+    body: tuple[str, bool, bool] | None = None
+    strict_rest = False
+    for idx, line in enumerate(command.split("\n")):
+        if body is not None:
+            delim, strip_tabs, script = body
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                kinds.append(("code", False))
+                body = pending.pop(0) if pending else None
+            else:
+                kinds.append(("heredoc", script))
+            continue
+        if strict_rest:
+            kinds.append(("code", False))
+            continue
+        if (state is None and not continued and line.lstrip().startswith("#")
+                and not (idx == 0 and line.startswith("#!"))):
+            kinds.append(("comment", False))  # a comment ends at the newline, a trailing backslash included
+            continue
+        kinds.append(("code", False))
+        continued = False
+        i = 0
+        while i < len(line):
+            c = line[i]
+            if state in ("'",):
+                if c == "'":
+                    state = None
+            elif state in ('"', "$'", "`"):
+                if c == "\\":
+                    i += 1
+                elif c == (state[-1]):
+                    state = None
+            elif c == "\\":
+                if i == len(line) - 1:
+                    continued = True
+                i += 1
+            elif c == "'":
+                state = "$'" if i and line[i - 1] == "$" else "'"
+            elif c in ('"', "`"):
+                state = c
+            elif c == "#" and (i == 0 or line[i - 1] in _COMMENT_START):
+                break  # the rest of the line is a comment
+            elif line.startswith("<<", i) and not line.startswith("<<<", i):
+                m = _HEREDOC_OP.match(line, i)
+                if m is None:
+                    strict_rest = True
+                    break
+                delim = next(g for g in m.groups()[1:] if g is not None)
+                segment = _SEGMENT_SPLIT.split(line[:i])[-1]
+                pending.append((delim, m.group(1) == "-", _first_word(segment) in _SCRIPT_RUNNERS))
+                i = m.end()
+                continue
+            i += 1
+        if pending:
+            body = pending.pop(0)
+    return kinds
+
+
+def _word_in(text: str) -> str | None:
+    """The first refused word in `text`, as _API_KEY_WORD and _names_private_dir see it."""
+    m = _API_KEY_WORD.search(text)
+    if m:  # the whole name it is part of (TINFOIL_API_KEY, not API_KEY)
+        start, end = m.start(), m.end()
+        while start and (text[start - 1].isalnum() or text[start - 1] in "_-"):
+            start -= 1
+        while end < len(text) and (text[end].isalnum() or text[end] in "_-"):
+            end += 1
+        return text[start:end]
+    norm = _normalize_command(text)
+    m = _PRIVATE_DIR_WORD.search(norm)
+    if m:
+        return m.group(0)
+    return next((d for d in _private_dirs() if _normalize_command(d) in norm), None)
+
+
+def secret_word_match(command: str, *, sandboxed: bool) -> SecretWordMatch | None:
+    """The refused word in a Bash command and where it sits, or None when the command may run.
+
+    A speed bump in front of the permission prompt, not a boundary (see _names_private_dir): the OS sandbox,
+    which hides the key files and shh-code's home, and the file tools' key-file checks are. It refuses every
+    command that mentions an API key name, the cache secret or shh-code's home, with one relaxation: in a
+    sandboxed run, whole-line comments are not looked at. A comment never runs, and the sandbox hides the files
+    such a word could point to anyway, so a note like "# check how API keys are loaded" costs nothing to allow.
+    A line counts as a comment only when bash itself would read it as one (outside quotes, heredoc bodies and
+    backslash continuations, _line_kinds); the same comment in an unsandboxed run, a comment after a command on
+    the same line, heredoc bodies (which a heredoc into bash, sh or eval runs) and echo text are all checked,
+    and the rest of the command is checked exactly as before, as one text."""
+    kinds = _line_kinds(command)
+    lines = command.split("\n")
+    skip = {i for i, (kind, _) in enumerate(kinds) if sandboxed and kind == "comment"}
+    checked = "\n".join("" if i in skip else ln for i, ln in enumerate(lines))
+    if not (_API_KEY_WORD.search(checked) or _names_private_dir(checked)):
+        return None
+    for i, (line, (kind, script)) in enumerate(zip(lines, kinds, strict=True)):
+        if i in skip:
+            continue
+        word = _word_in(line)
+        if word is None:
+            continue
+        if kind == "comment":
+            where = IN_COMMENT
+        elif kind == "heredoc":
+            where = IN_HEREDOC_SCRIPT if script else IN_HEREDOC
+        else:
+            seg = next((p for p in _SEGMENT_SPLIT.split(line) if _word_in(p)), "")
+            where = IN_ECHO if _first_word(_normalize_command(seg)) in ("echo", "printf") else IN_COMMAND
+        return SecretWordMatch(_short_word(word), where)
+    # only the command as a whole spells it (a path split across lines, say)
+    return SecretWordMatch(_short_word(_word_in(checked) or "?"), IN_COMMAND)
+
+
+def _short_word(word: str) -> str:
+    word = plain_text(word).replace("'", "")
+    return word if len(word) <= 40 else word[:39] + "…"
+
+
+def secret_word_refusal(m: SecretWordMatch, *, again: bool = False) -> str:
+    """The Bash refusal for a secret word: which word, where it sits, and what to do instead; plainer when the
+    same word was refused a moment ago (SecretWordMemory)."""
+    word = escape_shh_tags(m.word)
+    rule = ("Bash commands that mention an *_API_KEY file or variable, the cache secret, or shh-code's home "
+            "directory (~/.shh or $SHH_HOME) are refused wherever the word appears; the tools never read, copy or "
+            "print API keys or secrets.")
+    if again:
+        return (f"refused again for the same word '{word}' (in {m.where}); don't retry a variant of this "
+                f"command, use Write/Edit for file text and Grep to search for it. {rule}")
+    return (f"refused: '{word}' appears in {m.where}. {rule} Write file contents with Write, Edit or MultiEdit "
+            "(file text may mention these words) and search for them with Grep; keep the words out of Bash "
+            "commands entirely, comments included.")
+
+
+class SecretWordMemory:
+    """The secret words one agent's last WINDOW Bash calls were refused for, so a model that rewords a refused
+    command is told plainly to stop. Each agent (and sub-agent) has its own."""
+    WINDOW = 10
+
+    def __init__(self) -> None:
+        self._recent: deque[str | None] = deque(maxlen=self.WINDOW)
+        self._lock = threading.Lock()
+
+    def note(self, key: str | None) -> bool:
+        """Record one Bash call (`key`: the refused word's SecretWordMatch.key, None if it was not refused);
+        True when the same word was refused within the window."""
+        with self._lock:
+            again = key is not None and key in self._recent
+            self._recent.append(key)
+            return again
+
+
 PIPE_DRAIN_SECONDS = 5  # after a timeout kill, how long to wait for the rest of the output
 _running: dict[int, subprocess.Popen] = {}  # thread ident -> its running Bash command
 _running_lock = threading.Lock()
@@ -1211,7 +1402,9 @@ _BASH_USE = ("Run a bash command in the working directory; returns exit code, st
              "tests, builds and other programs; to read, search or edit files use the file tools, which stay in "
              "the project, cost fewer tokens and show the user what changed. Call the project's interpreter (e.g. "
              ".venv/bin/python) or python3: bare python is often missing. "
-             "No interactive commands (editors, pagers), sleeps or polling loops. Long output is truncated. ")
+             "No interactive commands (editors, pagers), sleeps or polling loops. Long output is truncated. "
+             "Commands that mention API key names, the cache secret or ~/.shh are refused wherever the words "
+             "appear, so keep notes and prose out of commands. ")
 
 
 def bash_mode(session) -> str:

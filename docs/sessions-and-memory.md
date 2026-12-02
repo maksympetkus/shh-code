@@ -113,7 +113,7 @@ What still leaves the machine:
 | `github-proxy.tinfoil.sh` | the same lookup, only when api.github.com cannot be reached |
 | `tuf-repo-cdn.sigstore.dev` | Sigstore's trust root, refreshed once per run |
 | `kdsintf.amd.com` | AMD KDS, the certificate chain for an SEV-SNP enclave |
-| `cloud-api.phala.network` | Intel DCAP collateral for a TDX enclave; it receives the TDX quote (no prompt content) and the verdict is recomputed locally with dcap-qvl |
+| `api.trustedservices.intel.com`, `certificates.trustedservices.intel.com` | Intel's DCAP collateral for a TDX enclave, straight from Intel (PCS v4 and the root CA CRL); the requests name only the platform type (FMSPC) and PCK CA, never the quote, and the quote is verified locally with dcap-qvl |
 | `nras.attestation.nvidia.com` | NVIDIA NRAS, which checks the GPU evidence |
 
 What `--sealed` cannot promise:

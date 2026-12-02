@@ -58,6 +58,18 @@ class VerificationError(Exception):
 
     where: str  # set (only) by a few raisers to say where it happened; read with getattr and a default
     what: str  # set (only) when what failed was not a reply, e.g. a sub-agent's conversation summary
+    checks: list  # set (only) by a failed attestation: its checks as far as they ran (Check)
+    shown: bool  # set (only) by a failed re-attestation: True when on_renewed already showed it in full
+    # set (only) by a failed attestation: the message without text taken from Intel's replies (DCAP), for the
+    # model; read it with model_text()
+    model_text: str
+
+
+def model_text(e: BaseException) -> str:
+    """What a tool result may say about an error: its `model_text` when it has one (a failed attestation, whose
+    str() can quote, escaped, text from Intel's replies for the screen), else str(e)."""
+    text = getattr(e, "model_text", None)
+    return text if isinstance(text, str) else str(e)
 
 
 class BackendError(Exception):
@@ -220,10 +232,30 @@ class AttestationReport:
     # Plain facts about the enclave, never keys or secrets.
     audit: dict = field(default_factory=dict)
     limits_line: str = ""  # the same in one short line, for the startup banner ("" when there is none)
+    seconds: float | None = None  # how long the attestation took, when the backend timed it
+    # inputs this attestation took from a cache rather than asking again, in plain words (GitHub's release
+    # lists within their 10 minutes); never evidence or a verdict, which every attestation fetches and checks anew
+    reused: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
         return bool(self.checks) and all(c.ok for c in self.checks)
+
+
+@dataclass
+class Renewal:
+    """A re-attestation that a request waited for before it was sent (the session's time was up, or it was taken
+    out of use): told to Backend.on_renewed once it has passed or failed, after the reason line."""
+    model: str
+    reason: str  # the reason line's words, e.g. "because its attestation is 30 minutes old"
+    seconds: float
+    report: AttestationReport | None = None  # the passing attestation; None when it failed
+    error: str = ""  # why it failed
+    checks: list[Check] = field(default_factory=list)  # a failed attestation's checks, as far as they ran
+
+    @property
+    def ok(self) -> bool:
+        return self.report is not None and self.report.ok
 
 
 @dataclass
@@ -275,6 +307,9 @@ class Backend(ABC):
     # one-line notes worth keeping on screen (shown dim), such as an enclave host skipped during attestation;
     # None = nobody is listening
     on_note: Callable[[str], None] | None = None
+    # told the outcome of each re-attestation a request waited for (Renewal), passed or failed, unless the
+    # thread has an on_attested callback of its own (a sub-agent shows its re-attestations itself)
+    on_renewed: Callable[[Renewal], None] | None = None
 
     # Sub-agents send requests from worker threads over the same attested session. The results of
     # "the last response" (its verification and token usage) and the progress callback are therefore
@@ -438,6 +473,18 @@ class Backend(ABC):
         cb = getattr(self._thread_state(), "on_attested", None)
         if cb is not None:
             cb(report)
+
+    def _notify_renewed(self, renewal: Renewal) -> bool:
+        """Tell on_renewed how a re-attestation ended; True if it was shown. A thread with its own on_attested
+        (a sub-agent) shows its re-attestations itself, so it is not told twice. Showing it never affects the
+        verification: a failing callback is ignored, and a failed renewal raises all the same."""
+        if getattr(self._thread_state(), "on_attested", None) is not None or self.on_renewed is None:
+            return False
+        try:
+            self.on_renewed(renewal)
+        except Exception:  # noqa: BLE001 - a line on screen must never affect verification
+            return False
+        return True
 
     @abstractmethod
     def list_models(self) -> list[ModelInfo]:

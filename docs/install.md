@@ -30,6 +30,8 @@ pipx install --python /opt/homebrew/bin/python3.12 /path/to/shh-code
 
 Once shh-code is on PyPI, the commands become `uv tool install shh-code`, `uv tool install 'shh-code[voice]'` and `pipx install 'shh-code[voice]'`.
 
+These installs resolve the dependencies afresh, within the ranges in `pyproject.toml`; dcap-qvl, which verifies Intel quotes, is pinned to exactly 0.7.0 there and checked again at run time. For a hash-checked install of exactly the locked versions, run `pip install --require-hashes -r requirements.lock && pip install --no-deps .` from a checkout, in a virtual environment of its own.
+
 ### Updating
 
 To move to newer code, install again over the installed copy: `uv tool install --reinstall git+https://github.com/maksympetkus/shh-code` (or the path you installed from), or `pipx reinstall shh-code` (pipx remembers where it came from). Add the extra again if you had it.
@@ -63,6 +65,8 @@ git clone https://github.com/maksympetkus/shh-code.git && cd shh-code
 python -m venv .venv && . .venv/bin/activate
 pip install -e '.[dev]'     # pytest, ruff and mypy; '.[voice]' for voice mode
 ```
+
+Or, with uv, `uv sync --locked --extra dev` builds `.venv` from `uv.lock`, the exact versions the tests were run with, and fails if the lock no longer matches `pyproject.toml`.
 
 An editable install picks up code changes without reinstalling, and finds the API key files at the root of the checkout (see [API keys](files-and-keys.md#api-keys)). After a version bump, run the `pip install -e` again so the installed metadata (which `--version` reports) catches up.
 

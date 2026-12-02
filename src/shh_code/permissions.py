@@ -63,6 +63,10 @@ markers, so a long path is shown whole and never shortened. A Bash question with
 line: the detail shows the whole command already. ask_path names the directory an "always" would allow in its
 detail. A question of our own text that a very narrow terminal wraps can only wrap our own words.
 
+The main agent's AskUser questions (askuser.py) go through ask_user(): the same detail-then-question path and Esc
+watcher, so keys typed ahead never answer them, but the answer is free text, and Esc, Ctrl-C, Ctrl-D or an empty
+answer mean "declined" rather than stopping the turn. --yes, auto mode and "always" never answer them.
+
 Sub-agents share their parent's Permissions (and so its scope), so an "always" answer covers them too. Parallel
 sub-agents can ask at the same moment; the lock makes them wait their turn, one question at a time.
 """
@@ -358,6 +362,36 @@ class Permissions:
                 for key, word, _label in options:
                     if answer in (key, word):
                         return word
+
+    def ask_user(self, question: str, choices: list[str]) -> str | None:
+        """The model's AskUser question (askuser.py; `question` and `choices` already made safe, one line each):
+        the answer as typed (a choice's number or text of the user's own), or None when the user declined: Esc,
+        Ctrl-C, Ctrl-D or an empty answer. Ctrl-C here does not stop the turn. Asked like the other special
+        questions, through _show_detail and the Esc watcher, so keys typed ahead never answer it; --yes, auto mode
+        and "always" never answer it. The caller handles the no-terminal case."""
+        from .askuser import ANSWER_MAX, answer_prompt, detail_lines
+
+        with self.lock:
+            if not self.interactive:
+                return None
+            if self.before_ask is not None:
+                try:
+                    self.before_ask()
+                except Exception:  # noqa: BLE001 - a speech problem must never stop a question
+                    pass
+            prompt = self._show_detail(detail_lines(question, choices)) + self._encodable(answer_prompt(choices))
+            try:
+                watcher = escwatch.current()
+                if watcher is not None and self.input_fn is prompt_input:
+                    answer = watcher.ask(prompt, limit=ANSWER_MAX, esc="\x1b")
+                else:
+                    with escwatch.paused():
+                        answer = self.input_fn(prompt)
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if "\x1b" in answer or not answer.strip():
+                return None
+            return answer.strip()[:ANSWER_MAX]
 
     def ask_path(self, tool: str, verb: str, real: Path, directory: Path, *, asker: str = "") -> Decision:
         """May `tool` `verb` the real path `real`, outside the allowed directories? "always" adds `directory`

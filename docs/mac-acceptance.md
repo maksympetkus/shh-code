@@ -74,7 +74,7 @@ Expect `arm64 0.5.0`.
 Skip this section if your Mac has open internet access. Behind a proxy or firewall that allows only listed domains, allow these for everything except voice:
 
 ```
-*.tinfoil.containers.tinfoil.dev,router-0.tinfoil.sh,inference.tinfoil.sh,api.github.com,github-proxy.tinfoil.sh,tuf-repo-cdn.sigstore.dev,kdsintf.amd.com,cloud-api.phala.network,nras.attestation.nvidia.com,websearch.tinfoil.sh
+*.tinfoil.containers.tinfoil.dev,router-0.tinfoil.sh,inference.tinfoil.sh,api.github.com,github-proxy.tinfoil.sh,tuf-repo-cdn.sigstore.dev,kdsintf.amd.com,api.trustedservices.intel.com,certificates.trustedservices.intel.com,nras.attestation.nvidia.com,websearch.tinfoil.sh
 ```
 
 For voice add `github.com,release-assets.githubusercontent.com,huggingface.co,*.hf.co`. The checks in this document need two more: `sandbox_check --network` connects to `1.1.1.1` on port 443, and steps 5f and 5g fetch `example.com`; without them those two steps fail for reasons that have nothing to do with shh-code. Installing needs `pypi.org` and `files.pythonhosted.org`. [Network access](network.md#domains-to-allow) explains each host. A proxy that inspects TLS must leave the enclave hosts and `websearch.tinfoil.sh` alone: the connection is pinned to the attested key, so inspection breaks it by design.

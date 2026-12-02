@@ -33,6 +33,8 @@ FOREIGN_FLAGS = {
     "--ignore-submodules", "--no-ext-diff", "--no-index", "--no-textconv", "--output", "--pickaxe-", "--remotes",
     "--short", "--sort", "--stat", "--tags", "--textconv", "--work-tree",  # git
     "--editable", "--force-reinstall", "--no-binary", "--python", "--reinstall", "--with",  # uv, pip, pipx
+    "--extra", "--generate-hashes", "--locked", "--no-deps", "--python-version", "--require-hashes",
+    "--universal",  # uv sync / uv pip compile and pip, for the lock files
     "--unix-socket",  # curl
     "--install",  # xcode-select
     "--save", "--write",  # scripts/pin_voice_models.py
@@ -188,7 +190,9 @@ def test_every_host_in_the_code_is_in_the_network_section():
 
 # names in the code that shh-code never connects to (docs/network.md, "Names that are never contacted"): the
 # README's short table leaves them out
-NEVER_CONTACTED = {"tinfoil.sh", "token.actions.githubusercontent.com", "pii-filter.tinfoil.sh", "ghcr.io"}
+NEVER_CONTACTED = {"tinfoil.sh", "token.actions.githubusercontent.com", "pii-filter.tinfoil.sh", "ghcr.io",
+                   # identifiers in the config-registry layout's signed statements and bundles (configlayout.py)
+                   "registry.tinfoil.sh", "in-toto.io", "slsa.dev", "vnd.dev", "rekor.sigstore.dev"}
 
 
 def test_the_readme_network_table_covers_every_host_and_agrees_with_the_network_page():

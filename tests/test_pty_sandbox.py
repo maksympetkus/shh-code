@@ -64,7 +64,7 @@ def term(tmp_path):
 
     t = T()
     try:
-        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("›"))
+        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("\n\n›"))
         yield t
     finally:
         p.close(force=True)
@@ -92,10 +92,10 @@ def test_unsandboxed_question_yes_then_asked_again_and_no(term):
     term.send("y\r")
     term.pump(lambda s: "AFTER-TOOL" in s)
     assert "UNSANDBOXED" in term.text() and "UNSBX-42" in term.text()
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     term.send("rununsafe\r")
     term.pump(lambda s: asked(s, times=3))
     term.send("n\r")
     term.pump(lambda s: "denied" in s.lower())
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert term.text().count("AFTER-TOOL") == 1

@@ -23,8 +23,8 @@ searches), put all their <tool_call> blocks in one reply; calls that need no per
 time. After your calls, stop writing and wait: the results come back in the next message as \
 <tool_result name="..." id="...">...</tool_result> blocks.
 - Never write a <tool_result> yourself and never guess what a tool returned.
-{gated}- When the task is done, or you need input from the user, reply in plain text with no <tool_call> block. \
-That ends your turn.
+{update}{gated}- When the task is done, or you need input from the user, reply in plain text with no <tool_call> \
+block. That ends your turn.
 
 Available tools:
 {tools}
@@ -43,8 +43,14 @@ task is done, or you need input from the user, reply in plain text without calli
 def _emulated_tools_section(tools: dict[str, Tool]) -> str:
     gated = [t.name for t in tools.values() if t.gated]
     ask = (f"- {_join(gated)} ask the user for permission first. {_DENIAL}\n") if gated else ""
-    return _EMULATED_TOOLS.format(gated=ask, tools="\n\n".join(describe_tool(t) for t in tools.values()))
+    return _EMULATED_TOOLS.format(gated=ask, update=_EMULATED_UPDATE,
+                                  tools="\n\n".join(describe_tool(t) for t in tools.values()))
 
+
+# Every tool takes the optional "update" argument (toolcalls.UPDATE_PARAM). With native tools it is in each tool's
+# schema (Agent.tool_schemas); in the emulated format this one rule stands for it, rather than a line per tool.
+_EMULATED_UPDATE = ('- Any call may also carry "update" in its arguments: a few words for the user on what the call '
+                    'is for or how the work stands. It is optional; skip it on most calls.\n')
 
 _DENIAL = ("A denial is final: your turn ends there, and you must not try to get the same effect another way "
            "(other tools or sub-agents); ask the user how to proceed.")
@@ -132,6 +138,11 @@ _TODO_LINE = ("- For a task of more than about three steps, start with a TodoWri
               "and change or drop steps when the approach changes. Send each update in the same reply as the calls "
               "that do the work, never in a reply of its own. Skip the list for small tasks.\n")
 
+# The main agent keeps the user posted during a long turn (toolcalls.UPDATE_PARAM: shown dim above the call).
+_UPDATE_LINE = ("- On longer tasks, let the user know now and then how it is going: a short update on a tool call, or "
+                "a sentence of plain text in the same reply as the calls, above all when the plan changes or something "
+                "unexpected turns up. Not on every call, and never as a reply of its own.\n")
+
 # Added when an agent has SearchHistory (historysearch.py; settings "history_search").
 _HISTORY_LINE = ("- After a compaction, when you need an exact detail from earlier (an error message, what a file "
                  "held before it changed, what the user said), look it up with SearchHistory instead of guessing "
@@ -175,7 +186,8 @@ def build_system_prompt(cwd: str | os.PathLike | None = None, tools: dict[str, T
         cwd=cwd,
         os=os_name,
         tools_section=tools_section,
-        prefer=_prefer_line(tools, main) + (_TODO_LINE if main and "TodoWrite" in tools else "") + _history_line(tools),
+        prefer=_prefer_line(tools, main) + (_TODO_LINE if main and "TodoWrite" in tools else "")
+        + (_UPDATE_LINE if main else "") + _history_line(tools),
         finish=_FINISH if main else "",
     ) + (_user_shell_section(tools) if user_shell else "") + _steps_section(tools) + _web_section(tools)
 
@@ -265,7 +277,7 @@ newlines inside strings as \\n. No comments, no trailing commas, no code fences.
 - You may put several <tool_call> blocks in one reply. After your calls, stop writing and wait: the results \
 come back in the next message as <tool_result name="..." id="...">...</tool_result> blocks.
 - Never write a <tool_result> yourself and never guess what a tool returned.
-{gated}- When you have the answer, reply in plain text with no <tool_call> block. That ends your turn.
+{update}{gated}- When you have the answer, reply in plain text with no <tool_call> block. That ends your turn.
 
 Available tools:
 {tools}
@@ -283,7 +295,8 @@ def _chat_tools_section(tools: dict[str, Tool], native: bool) -> str:
                 f"interface. {ask}Never guess what a tool returned. When you have the answer, reply in plain "
                 "text without calling a tool.\n\n")
     ask = f"- {_join(gated)} ask the user for permission first. {_CHAT_DENIAL}\n" if gated else ""
-    return _CHAT_EMULATED_RULES.format(gated=ask, tools="\n\n".join(describe_tool(t) for t in tools.values()))
+    return _CHAT_EMULATED_RULES.format(gated=ask, update=_EMULATED_UPDATE,
+                                       tools="\n\n".join(describe_tool(t) for t in tools.values()))
 
 
 def build_chat_system_prompt(tools: dict[str, Tool], *, native: bool = False) -> str:

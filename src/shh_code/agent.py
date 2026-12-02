@@ -56,7 +56,17 @@ from typing import TYPE_CHECKING, Any
 
 from . import escwatch, historysearch, jsondepth, scope as _scope
 from .activity import fold_ascii
+from .askuser import (
+    ASK_USER_NAME,
+    ASK_USER_TOOL,
+    NO_TERMINAL as ASK_NO_TERMINAL,
+    NOT_ALONE as ASK_NOT_ALONE,
+    SUB_AGENT as ASK_SUB_AGENT,
+    answer_text,
+    parse_ask,
+)
 from .attestation import configpolicy
+from .attestation.tinfoil import LAYOUT_UNSUPPORTED
 from .backends.base import (
     CONNECTION_DROPPED,
     IDLE,
@@ -72,6 +82,7 @@ from .backends.base import (
     BackendError,
     ConnectionDropped,
     ProviderRefusal,
+    Renewal,
     ResponseVerification,
     TransportError,
     VerificationError,
@@ -102,7 +113,17 @@ from .safetools import SAFE_TOOLS, TodoList, clean_todo_text, make_todo_tool
 from .sandbox import ProtectedChange, in_git_dir as _sandbox_in_git_dir
 from .timing import ReplyTiming, TurnTiming, fmt_secs, tool_suffix
 from .todoview import checklist, doing, status_variants, todo_calls
-from .toolcalls import FORMAT_REMINDER, ParseResult, StreamFilter, ToolCall, parse_tool_calls, summarize_call
+from .toolcalls import (
+    FORMAT_REMINDER,
+    UPDATE_DESCRIPTION,
+    UPDATE_PARAM,
+    ParseResult,
+    StreamFilter,
+    ToolCall,
+    parse_tool_calls,
+    split_update,
+    summarize_call,
+)
 from .tools import (
     AGENT_TOOL as _BASE_AGENT_TOOL,
     AGENT_TOOL_NAME,
@@ -111,6 +132,7 @@ from .tools import (
     STEPS_TOOL_NAME,
     TOOLS,
     Param,
+    SecretWordMemory,
     Tool,
     ToolError,
     agent_tool_without_bash,
@@ -206,7 +228,8 @@ AGENT_TOOL = replace(_BASE_AGENT_TOOL, params=[*_BASE_AGENT_TOOL.params,
                                    "cap (default: yours)", False)])
 
 PARENT_TOOLS: dict[str, Tool] = {**BASE_TOOLS, AGENT_TOOL_NAME: AGENT_TOOL,
-                                 AGENT_RESULT_NAME: make_agent_result_tool({})}  # rebound per agent
+                                 AGENT_RESULT_NAME: make_agent_result_tool({}),  # rebound per agent
+                                 ASK_USER_NAME: ASK_USER_TOOL}  # the main agent only (askuser.py)
 TODO_TOOL_NAME = "TodoWrite"
 CODE, CHAT = "code", "chat"
 MODES = (CODE, CHAT)
@@ -249,8 +272,21 @@ def verification_failed_text(reason: str = "", *, utf8: bool = True, what: str =
         plain = reason[reason.index(configpolicy.OUTDATED):]
         stopped = ", and this turn was stopped" if outcome.endswith("this turn was stopped") else ""
         return f"{sign} {plain[:1].upper()}{plain[1:]}. Nothing was sent to that enclave{stopped}."
+    if layout_unsupported(reason):  # no host it can verify, rather than a doubt about one: said as it is
+        plain = reason[reason.index("every "):] if "every " in reason else reason
+        where = (what[len("a reply "):] if what.startswith("a reply ") else
+                 "" if what == "that reply" else f"while getting {what}")
+        stopped = " This turn was stopped." if outcome.endswith("this turn was stopped") else ""
+        return f"{sign} {plain[:1].upper()}{plain[1:]}.{f' (This happened {where}.)' if where else ''}{stopped}"
     why = f" ({reason})" if reason else ""
     return f"{sign} shh couldn't confirm {what} came from the verified enclave{why}, so {outcome}."
+
+
+def layout_unsupported(reason: object) -> bool:
+    """Whether a verification failure is that no host could be used because they are on an attestation layout
+    this version can't verify yet (attestation.tinfoil.LAYOUT_UNSUPPORTED): the remedy is a newer shh-code or
+    another model, not /attest."""
+    return LAYOUT_UNSUPPORTED in str(reason)
 
 
 def policy_outdated(reason: object) -> bool:
@@ -315,7 +351,8 @@ class TurnResult:
     # status "cut": nothing usable came (CUT_IN_CALL, CUT_IN_REASONING), `reason` says which
     cut: bool = False
     reason: str = ""
-    outdated: bool = False  # status "verification_failed": the config policy does not know a setting yet
+    outdated: bool = False  # status "verification_failed": the config policy does not know a setting yet, or
+    # every host is on an attestation layout this version can't verify yet
 
     @property
     def ok(self) -> bool:
@@ -483,6 +520,7 @@ class Agent:
         self._box: BatchBox | None = None  # the counts of the batch on screen (two or more calls; batchbox.py)
         self._step_prefix = ""  # in front of a step's call line while it runs ("2/3 ", _run_steps)
         self._steps_run: set[str] = set()  # Steps calls of this batch that _run_steps took on (their steps are counted)
+        self._reply_names: list[str] = []  # tool names of the reply's calls (_begin_batch; AskUser must be alone)
         self._pool: ThreadPoolExecutor | None = None
         self.history: list[dict] = []
         # every reply that passed verification, sub-agents' included (shared with them, like usage):
@@ -493,6 +531,8 @@ class Agent:
         # enclaves of other models first attested during this turn for a sub-agent (recorder.attestation_facts
         # plus "for": the sub-agent's label); the turn's audit record lists them
         self.attested_log: list[dict] = []
+        # the secret words this agent's recent Bash calls were refused for (tools.SecretWordMemory)
+        self.secret_words = SecretWordMemory()
         self.recorder = None  # sessions.SessionRecorder (or None): saves each turn when it ends
         # voice.speaker.ReplySpeech while voice is on (main agent only; sub-agents never speak): gets exactly
         # the reply text shown with ui.reply, and only speaks what the backend has authenticated (see there)
@@ -509,6 +549,8 @@ class Agent:
             backend.on_status = self.ui.set_status
         if depth == 0 and getattr(backend, "on_note", None) is None:
             backend.on_note = self.ui.note
+        if depth == 0 and getattr(backend, "on_renewed", None) is None:
+            backend.on_renewed = self.show_renewal
         if depth == 0 and hasattr(self.ui.status, "set_segment"):
             self.ui.status.set_segment("usage", self.usage.status_variants)
             self.ui.status.set_segment("todo", self.todo_segment, first=True)
@@ -531,7 +573,7 @@ class Agent:
             else:
                 tools = PARENT_TOOLS if depth < MAX_DEPTH else BASE_TOOLS
         if depth >= MAX_DEPTH:
-            tools = {n: t for n, t in tools.items() if n not in (AGENT_TOOL_NAME, AGENT_RESULT_NAME)}
+            tools = {n: t for n, t in tools.items() if n not in (AGENT_TOOL_NAME, AGENT_RESULT_NAME, ASK_USER_NAME)}
         session = getattr(self.permissions, "bash_sandbox", None)
         no_bash = bash_mode(session) == "none"  # --sealed without an OS sandbox: no agent has Bash
         if AGENT_TOOL_NAME in tools and (sessions is not None or no_bash):
@@ -735,6 +777,8 @@ class Agent:
             backend.on_status = self.ui.set_status
         if self.depth == 0 and getattr(backend, "on_note", None) is None:
             backend.on_note = self.ui.note
+        if self.depth == 0 and getattr(backend, "on_renewed", None) is None:
+            backend.on_renewed = self.show_renewal
         self.backend = backend
         self._model = model
         if report is not None and report.signing_address:
@@ -846,6 +890,9 @@ class Agent:
         """A TodoWrite call: no tool line and no permission; the checklist (todoview.checklist) when the list
         changed, on the main agent's screen only (a sub-agent's row shows its step), and with -p only with
         --verbose. Its result is the short acknowledgement."""
+        if call.update:
+            self.ui.set_status(IDLE)
+            self.show_update(call.update)
         ok, text = run_tool(call.name, call.arguments, self.cwd, self.tools, access=_scope.Access(self.scope))
         if not ok:
             self.ui.set_status(IDLE)
@@ -885,6 +932,9 @@ class Agent:
         for t in self.tools.values():
             props = {p.name: {"type": p.type, "description": p.description, **({"items": p.items} if p.items else {})}
                      for p in t.params}
+            # every tool takes the optional update (toolcalls.UPDATE_PARAM), added here rather than tool by tool; the
+            # loop takes it out of the arguments before anything else sees them (toolcalls.split_update)
+            props[UPDATE_PARAM] = {"type": "string", "description": UPDATE_DESCRIPTION}
             out.append({"type": "function", "function": {
                 "name": t.name, "description": t.description,
                 "parameters": {"type": "object", "properties": props,
@@ -907,8 +957,9 @@ class Agent:
     def deliver_queued(self) -> bool:
         """At a safe point inside a turn (a tool round's results are in, the next request is about to go): the
         messages the user queued meanwhile go into the history as one user message (msgqueue.delivery_text),
-        shown on screen as the user's. Emulated tool calls put their results in a user message, which this
-        one joins (_add_user keeps the roles alternating). The main agent only; True if anything went."""
+        shown once on screen as the user's own message (msgqueue.shown_text: as typed, without the head).
+        Emulated tool calls put their results in a user message, which this one joins (_add_user keeps the
+        roles alternating). The main agent only; True if anything went."""
         if self.depth != 0 or self.queued is None:
             return False
         try:
@@ -917,10 +968,13 @@ class Agent:
             return False
         if not messages:
             return False
-        from .msgqueue import delivery_text
+        from .msgqueue import delivery_text, shown_text
 
         text = delivery_text(messages)
-        self.ui.user_message(text)
+        gap = getattr(self.ui, "gap", None)
+        if callable(gap):
+            gap()  # set apart from the tool output above, as a message typed at the prompt is
+        self.ui.user_message(shown_text(messages))
         self._add_user(text)
         return True
 
@@ -1234,7 +1288,8 @@ class Agent:
                 return reply
             # sub-agents parse every tool name, so a call to one they lack gets an error result, not a repair
             # memory tools are parsed too, so a call to one this agent lacks is refused with a reason (_refusal)
-            sub_known = [*BASE_TOOLS, AGENT_TOOL_NAME, AGENT_RESULT_NAME, STEPS_TOOL_NAME, historysearch.NAME]
+            sub_known = [*BASE_TOOLS, AGENT_TOOL_NAME, AGENT_RESULT_NAME, STEPS_TOOL_NAME, historysearch.NAME,
+                         ASK_USER_NAME]
             known = [*(self.tools if self.depth == 0 else sub_known),
                      *(n for n in MEMORY_TOOL_NAMES if n not in self.tools or self.depth), *WEB_TOOL_NAMES]
             known = list(dict.fromkeys(known))
@@ -1389,11 +1444,11 @@ class Agent:
         refusal = self._refusal(name)
         if refusal:
             try:
-                shown = jsondepth.loads(c.get("arguments") or "{}")
+                shown, update = split_update(jsondepth.loads(c.get("arguments") or "{}"))
             except (ValueError, RecursionError):
-                shown = {}
+                shown, update = {}, ""
             self.ui.set_status(IDLE)
-            self.ui.tool(summarize_call(ToolCall(name, shown if isinstance(shown, dict) else {}, c.get("id", ""))))
+            self._show_call(ToolCall(name, shown if isinstance(shown, dict) else {}, c.get("id", ""), update))
             self.ui.warn(f"  {refusal}")
             return "error", refusal, False
         if name not in self.tools:
@@ -1406,7 +1461,8 @@ class Agent:
         if not isinstance(args, dict):
             self.ui.warn(f"  {name}: the arguments are not a JSON object; not run.")
             return "error", "arguments must be a JSON object; nothing was run, please resend the call", False
-        call = ToolCall(name, args, c["id"])
+        args, update = split_update(args)  # before anything else sees the arguments
+        call = ToolCall(name, args, c["id"], update)
         if name == TODO_TOOL_NAME:
             return (*self._todo_call(call), False)
         self._turn_calls += 1
@@ -1416,10 +1472,12 @@ class Agent:
                 return (*self._agent_call(call, list(map(_native_agent_call, rest))), False)
             if name == STEPS_TOOL_NAME:
                 return (*self._run_steps(call), False)
+            if name == ASK_USER_NAME:
+                return (*self._ask_user(call), False)
             if call.id in self._prefetched:
                 return (*self._collect(call), False)
             self.ui.set_status(IDLE)
-            self.ui.tool(summarize_call(call))
+            self._show_call(call)
             status, text = self._execute(call)
         except KeyboardInterrupt:
             return (*self._interrupted_call(call.id), True)
@@ -1431,6 +1489,8 @@ class Agent:
             return NO_NESTING
         if name == AGENT_RESULT_NAME and name not in self.tools:
             return "AgentResult is only available to the main agent"
+        if name == ASK_USER_NAME and name not in self.tools:
+            return ASK_SUB_AGENT if self.depth else "AskUser is not available in this session"
         if name in MEMORY_TOOL_NAMES and name not in self.tools:
             if self.memory is None:
                 return f"{name} is not available: memory is off in this session"
@@ -1465,6 +1525,29 @@ class Agent:
             self.ui.set_status(IDLE)
             self._agent_results.update(run_agents(self, pending))
         return self._agent_results.pop(call.id)
+
+    def _ask_user(self, call: ToolCall) -> tuple[str, str]:
+        """An AskUser call (askuser.py; the main agent only, _refusal stops a sub-agent's): refused when other calls
+        share its reply (TodoWrite aside) or its arguments do not hold a question; with nobody at a terminal (-p,
+        piped input) it answers at once that no answer is available; otherwise the question is put to the user
+        and the answer, or that they declined, is the result. --yes and auto mode never answer it."""
+        self.ui.set_status(IDLE)
+        self._show_call(call)
+        names = self._reply_names
+        if any(n not in (ASK_USER_NAME, TODO_TOOL_NAME) for n in names) or names.count(ASK_USER_NAME) > 1:
+            self.ui.warn("  AskUser refused: it must be the only call in its reply.")
+            return "error", ASK_NOT_ALONE
+        question, choices, problem = parse_ask(call.arguments)
+        if problem:
+            self.ui.warn(f"  AskUser refused: {problem}")
+            return "error", f"AskUser refused: {problem}. Nothing was asked."
+        if not self.permissions.interactive or getattr(self.ui, "oneshot", False):
+            self.ui.info("  no terminal to ask on: the model is told to use its judgement")
+            return "ok", ASK_NO_TERMINAL
+        answer = self.permissions.ask_user(question, choices)
+        if answer is None:
+            self.ui.info("  you declined to answer")
+        return "ok", answer_text(answer, choices)
 
     def _execute(self, call: ToolCall) -> tuple[str, str]:
         """Permission check, then run. May raise KeyboardInterrupt."""
@@ -1518,7 +1601,8 @@ class Agent:
             decision, run = self._bash_decision(call, tool, detail)
             # the scan's changes come back as data, the moment it has them (_protected_report)
             record = ProtectedRecord(call.name)
-            access = replace(access, bash=replace(run, on_protected=partial(self._protected_report, record)))
+            access = replace(access, bash=replace(run, on_protected=partial(self._protected_report, record),
+                                                  secret_words=self.secret_words))
         else:
             decision = self.permissions.check(call.name, tool.summarize(call.arguments, full=True), detail, once=once,
                                               why=why)
@@ -1917,7 +2001,8 @@ class Agent:
             self.ui.ensure_newline()
             if dropped:
                 self.ui.warn(f"{approx_tokens(dropped)} of unverified text discarded (never shown).")
-            return self._verification_failed(str(e))
+            # a re-attestation that failed before anything was sent has been shown in full (show_renewal)
+            return self._verification_failed(None if getattr(e, "shown", False) else str(e), cause=str(e))
         except ProviderRefusal as e:  # out of credit, key rejected, rate limited: the turn ends, the model is not told
             self.ui.set_status(IDLE)
             self._clear_anchor()
@@ -2045,10 +2130,40 @@ class Agent:
         chars = sum(len(c) for c in content)
         return stats + (f" · {approx_tokens(chars)}" if chars else "")
 
+    def show_renewal(self, r: Renewal) -> None:
+        """The outcome of a re-attestation a request waited for, under its reason line: one ✓ line with the
+        checks that passed and how long it took (and what came from a cache, if anything), every check with
+        --verbose. A failure lists every check as the startup does, then says nothing was sent."""
+        from .banner import check_tone
+
+        sep = " · " if getattr(self.ui, "utf8", True) else " - "
+        if r.ok and r.report is not None:
+            checks = r.report.checks
+            line = f"{r.model} re-attested: {len(checks)}/{len(checks)} checks{sep}{r.seconds:.1f}s"
+            if r.report.reused:
+                line += f"{sep}reused {', '.join(r.report.reused)}"
+            self.ui.check(True, line)
+            if self.verbose:
+                for c in checks:
+                    self.ui.check(c.ok, c.name + (f": {c.detail}" if c.detail else ""), tone=check_tone(c))
+            return
+        passed = sum(c.ok for c in r.checks)
+        head = f"{r.model} re-attestation failed" + (f": {passed}/{len(r.checks)} checks passed" if r.checks else "")
+        self.ui.check(False, f"{head}{sep}{r.seconds:.1f}s")
+        for c in r.checks:
+            self.ui.check(c.ok, c.name + (f": {c.detail}" if c.detail else ""), tone=check_tone(c))
+        error = ' '.join(r.error.split()).rstrip('.')
+        if layout_unsupported(error) and error.startswith("every "):  # already says nothing was sent
+            self.ui.error(f"ATTESTATION FAILED: {error}. This turn was stopped.", wrap=True)
+            return
+        self.ui.error(f"ATTESTATION FAILED: {error}. Nothing was sent to that enclave, and this turn was stopped.",
+                      wrap=True)
+
     def _verification_failed(self, problem: str | None = None, *, what: str = "that reply",
-                             outcome: str = DISCARDED) -> TurnResult:
+                             outcome: str = DISCARDED, cause: str | None = None) -> TurnResult:
         """End the turn after a reply failed verification: drop the attested session and say so, once, in red
-        (`problem` None: the caller has already said it). The REPL adds VERIFICATION_NEXT (cli._turn)."""
+        (`problem` None: the caller has already said it; `cause`, the failure's text all the same, for choosing
+        the advice). The REPL adds VERIFICATION_NEXT (cli._turn), or OUTDATED_NEXT when `outdated`."""
         self.backend.drop_session()  # the backend already does this; repeated here to fail closed
         if problem is not None:
             self.ui.error(verification_failed_text(problem, utf8=getattr(self.ui, "utf8", True), what=what,
@@ -2056,7 +2171,8 @@ class Agent:
         # never a dropped connection: that is a TransportError (TurnResult "backend_error", dropped), whatever
         # a verification failure's message says
         return TurnResult("verification_failed",
-                          outdated=problem is not None and policy_outdated(problem))
+                          outdated=(problem is not None and (policy_outdated(problem) or layout_unsupported(problem)))
+                          or (cause is not None and layout_unsupported(cause)))
 
     def _verification_problem(self, v: ResponseVerification | None) -> str:
         # The backend raises on failure; this is a second, fail-closed look at its result.
@@ -2106,7 +2222,7 @@ class Agent:
                 refusal = self._refusal(call.name)
                 if refusal:
                     self.ui.set_status(IDLE)
-                    self.ui.tool(summarize_call(call))  # the call's own line, as for every other call of the batch
+                    self._show_call(call)  # the call's own line, as for every other call of the batch
                     self.ui.warn(f"  {refusal}")
                     add(call, "error", refusal)
                     continue
@@ -2120,11 +2236,13 @@ class Agent:
                         status, text = self._agent_call(call, parsed.calls[i:])
                     elif call.name == STEPS_TOOL_NAME:
                         status, text = self._run_steps(call)
+                    elif call.name == ASK_USER_NAME:
+                        status, text = self._ask_user(call)
                     elif call.id in self._prefetched:
                         status, text = self._collect(call)
                     else:
                         self.ui.set_status(IDLE)
-                        self.ui.tool(summarize_call(call))
+                        self._show_call(call)
                         status, text = self._execute(call)
                 except KeyboardInterrupt:
                     self._cancel_pending()
@@ -2145,7 +2263,7 @@ class Agent:
         pure tools). TodoWrite and Agent keep their own, ordered paths."""
         tool = self.tools.get(call.name)
         return (tool is not None and not tool.gated and call.name not in GATED_TOOLS
-                and call.name not in (AGENT_TOOL_NAME, TODO_TOOL_NAME, STEPS_TOOL_NAME)
+                and call.name not in (AGENT_TOOL_NAME, TODO_TOOL_NAME, STEPS_TOOL_NAME, ASK_USER_NAME)
                 and not self._refusal(call.name)
                 and isinstance(call.arguments, dict)
                 # a path outside the allowed directories needs a question, a refused one a message: in order
@@ -2156,6 +2274,8 @@ class Agent:
         self._prefetched = {}
         self._box = None
         self._steps_run = set()
+        # the tool names of the reply's calls ("" for one that does not parse): AskUser must be alone (_ask_user)
+        self._reply_names = [c.name if c is not None else "" for c in calls]
         if calls and todo_calls(calls) == len(calls):  # a reply that only updated the todo list
             self.todo_stats["alone"] += len(calls)
         ordered = sum(self._steps_in(c) for c in calls)  # a Steps call counts as its steps
@@ -2216,6 +2336,9 @@ class Agent:
         failure; a Steps inside Steps would only nest what is already a flat list. May raise KeyboardInterrupt,
         leaving what the steps so far amounted to for _interrupted_call."""
         steps, problem = parse_steps(call.arguments)
+        updates = step_updates(call.arguments) if not problem else []
+        self.ui.set_status(IDLE)
+        self.show_update(call.update)
         if problem:
             problem = plain_text(problem)  # escaped with the rest of the result, like any call's (_with_instructions)
             self.ui.set_status(IDLE)
@@ -2231,7 +2354,7 @@ class Agent:
                 self._batch_result("skipped", text)
                 parts.append(f"## {head}: skipped\n{text}")
                 continue
-            step = ToolCall(name, args, f"{call.id}.{n}")
+            step = ToolCall(name, args, f"{call.id}.{n}", updates[n - 1])
             self.ui.set_status(IDLE)
             self._step_prefix = f"{n}/{total} "
             try:
@@ -2265,7 +2388,19 @@ class Agent:
 
     def _tool_line(self, call: ToolCall) -> None:
         """A call's own line; a step's starts with its number ("2/3")."""
+        self._show_call(call)
+
+    def _show_call(self, call: ToolCall) -> None:
+        """A call's own line (a step's starts with its number, "2/3"), with the model's update for it above it."""
+        self.show_update(call.update)
         self.ui.tool(self._step_prefix + summarize_call(call))
+
+    def show_update(self, update: str) -> None:
+        """The model's update on a call (toolcalls.UPDATE_PARAM, already one clean line): a dim line on the main
+        agent's screen, the activity on a sub-agent's status row (subagent.SubUI.model_update)."""
+        shown = getattr(self.ui, "model_update", None)
+        if update and callable(shown):
+            shown(update)
 
     def _batch_result(self, status: str, text: str) -> None:
         if self._box is not None:
@@ -2308,7 +2443,7 @@ class Agent:
         """Result of a call started by _start_safe, shown like any other. Ctrl-C raises KeyboardInterrupt."""
         fut = self._prefetched.pop(call.id)
         self.ui.set_status(IDLE)
-        self.ui.tool(summarize_call(call))
+        self._show_call(call)
         if not fut.done():
             self.ui.set_status(TOOL, self._batch_label)
         ok, text = self._wait(fut)
@@ -2813,7 +2948,10 @@ def _native_tool_call(c: dict) -> ToolCall | None:
         args = jsondepth.loads(c.get("arguments") or "{}")
     except (ValueError, RecursionError):
         return None
-    return ToolCall(c.get("name", ""), args, c["id"]) if isinstance(args, dict) else None
+    if not isinstance(args, dict):
+        return None
+    args, update = split_update(args)
+    return ToolCall(c.get("name", ""), args, c["id"], update)
 
 
 def _native_agent_call(c: dict) -> ToolCall | None:
@@ -2824,7 +2962,10 @@ def _native_agent_call(c: dict) -> ToolCall | None:
         args = jsondepth.loads(c.get("arguments") or "{}")
     except (ValueError, RecursionError):
         return None
-    return ToolCall(AGENT_TOOL_NAME, args, c["id"]) if isinstance(args, dict) else None
+    if not isinstance(args, dict):
+        return None
+    args, update = split_update(args)
+    return ToolCall(AGENT_TOOL_NAME, args, c["id"], update)
 
 
 @dataclass
@@ -2862,17 +3003,42 @@ def parse_steps(args: Any) -> tuple[list[tuple[str, dict]], str]:
             except (ValueError, RecursionError):
                 return [], f"step {n}: arguments are not valid JSON"
         if a is None:
-            a = {k: v for k, v in item.items() if k not in ("tool", "name")}
+            a = {k: v for k, v in item.items() if k not in ("tool", "name", UPDATE_PARAM)}
         if not isinstance(a, dict):
             return [], f"step {n}: arguments must be an object"
+        a = split_update(a)[0]  # a step's own update is taken out like any call's (step_updates shows it)
         if name == AGENT_TOOL_NAME:
             return [], "Agent calls cannot be steps: sub-agents run side by side, so start them in a call of their own"
         if name == STEPS_TOOL_NAME:
             return [], "a Steps call cannot be a step: put every step in one list"
         if name == TODO_TOOL_NAME:
             return [], "TodoWrite cannot be a step: send it in the same reply, beside the Steps call"
+        if name == ASK_USER_NAME:
+            return [], "AskUser cannot be a step: ask in a reply of its own, then make the calls"
         out.append((name, a))
     return out, ""
+
+
+def step_updates(args: Any) -> list[str]:
+    """The update of each step of a Steps call that parse_steps accepts ("" for none), in order: the one inside the
+    step's arguments, else one beside "tool" and "arguments" in the step itself."""
+    raw = args.get("steps") if isinstance(args, dict) else None
+    if isinstance(raw, str):
+        try:
+            raw = jsondepth.loads(raw)
+        except (ValueError, RecursionError):
+            return []
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        a = item.get("arguments", item.get("args")) if isinstance(item, dict) else None
+        if isinstance(a, str):
+            try:
+                a = jsondepth.loads(a)
+            except (ValueError, RecursionError):
+                a = None
+        inner = split_update(a)[1] if isinstance(a, dict) else ""
+        out.append(inner or (split_update(item)[1] if isinstance(item, dict) else ""))
+    return out
 
 
 def step_failure(name: str, status: str, text: str) -> str:

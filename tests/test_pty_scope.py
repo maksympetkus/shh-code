@@ -81,7 +81,7 @@ def term(tmp_path):
 
     t = T()
     try:
-        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("›"))
+        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("\n\n›"))
         yield t
     finally:
         p.close(force=True)
@@ -111,14 +111,14 @@ def test_always_for_the_directory(term):
         assert shown.replace(" ", "") in screen, shown
     term.send("a\r")
     term.pump(lambda s: "AFTER-TOOL" in s)
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     term.send("readout\r")
     term.pump(lambda s: s.count("AFTER-TOOL") == 2)
     assert term.text().count("[a]lways for") == 1  # not asked again
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     term.send("/add-dir\r")
     # the listing is several lines written one by one: wait for the prompt after it, not just its first line
-    term.pump(lambda s: "The file tools may use:" in s and s.rstrip().endswith("›"))
+    term.pump(lambda s: "The file tools may use:" in s and s.rstrip().endswith("\n\n›"))
     listing = term.flat().split("The file tools may use:")[-1]
     assert term.outside + " (read)" in listing  # the line may wrap
 
@@ -128,7 +128,7 @@ def test_no_denies(term):
     term.pump(question_shown(term))
     term.send("n\r")
     term.pump(lambda s: "denied" in s.lower())
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "OUTSIDE-CONTENT" not in term.text() and "AFTER-TOOL" not in term.text()
     term.send("ok then\r")
     term.pump(lambda s: "QUICK-THEN" in s)

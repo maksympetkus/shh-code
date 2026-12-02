@@ -238,7 +238,7 @@ def test_sub_agent_auto_compacts_without_on_compaction(tmp_path):
         return ("", [tc("Agent", "a1", description="d", prompt="subtask")])
 
     agent, b, _ = make(tmp_path, respond, native=True, on_compaction=infos.append)
-    agent.window = 16000  # the sub-agent inherits it
+    agent.window = 17000  # the sub-agent inherits it (sized for the tool schemas, each with its update)
     agent.compact_threshold = 0.5
     assert agent.run_turn("go").ok
     summaries = [m for m, _ in b.requests if is_summary_request(m)]
@@ -262,7 +262,7 @@ def test_sub_agent_summary_failing_verification_is_reported_once_and_plainly(tmp
         return ("", [tc("Agent", "a1", description="d", prompt="subtask")])
 
     agent, b, out = make(tmp_path, respond, native=True, verbose=verbose)
-    agent.window = 16000
+    agent.window = 17000
     agent.compact_threshold = 0.5
     assert agent.run_turn("go").status == "verification_failed"
     text = out.getvalue()

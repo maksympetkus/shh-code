@@ -377,7 +377,7 @@ def test_pty_two_line_message_block_reply_and_spacing(tmp_path):
         pump(lambda s: "/help commands" in s and any(r.startswith("› ") for r in screen.display))
         time.sleep(0.2)
         p.send("first line of mine\x1b\rsecond line\r")  # Alt-Enter makes it two lines
-        pump(lambda s: "turn in" in s and s.rstrip().endswith("›"))
+        pump(lambda s: "turn in" in s and s.rstrip().endswith("\n\n›"))
         time.sleep(0.2)
         pump(lambda s: True, timeout=0.2)
         rows = [r.rstrip() for r in screen.display]

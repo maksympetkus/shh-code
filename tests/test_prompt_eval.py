@@ -135,15 +135,20 @@ def test_old_arm_is_e45c85e_byte_for_byte(tmp_path):
     # the reviews asked for in the Bash description, plus ~100 for the sub-agent guidance asked for after the
     # sub-agent failure diagnosis: split work, file:line findings, Grep first; max_tokens includes reasoning; plus
     # ~60 for the line on messages the user typed while a turn ran, msgqueue.py; plus ~90 for the main agent's
-    # todo-list line, todoview.py, whose shorter TodoWrite description gives some of it back)
+    # todo-list line, todoview.py, whose shorter TodoWrite description gives some of it back; plus ~40 for the
+    # Bash line saying secret words are refused anywhere in a command, tools._BASH_USE; plus ~70 for the main agent's
+    # line on keeping the user posted with updates, and in the emulated prompt ~160 for the AskUser tool's
+    # description and the one rule standing for every tool's optional "update" argument)
     for native in (True, False):
         new = pe.system_prompt("new", "/work/p", native=native)
         assert new != old["native" if native else "emulated"]
-        assert len(new) - len(old["native" if native else "emulated"]) <= 2950
-    # the native tool schemas grow too, bounded on their own (~300 tokens, plus ~25 for TodoWrite's "now")
+        assert len(new) - len(old["native" if native else "emulated"]) <= 4050
+    # the native tool schemas grow too, bounded on their own (~300 tokens, plus ~25 for TodoWrite's "now", plus
+    # ~40 for the Bash line on secret words, plus ~175 for the AskUser tool; the "update" property every schema gets
+    # is added in Agent.tool_schemas and measured in test_update_param.py)
     new_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("new")), ensure_ascii=False)
     old_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("old")), ensure_ascii=False)
-    assert 0 < len(new_schemas) - len(old_schemas) <= 1400
+    assert 0 < len(new_schemas) - len(old_schemas) <= 2260
 
 
 def test_budget_guard(tmp_path):

@@ -33,6 +33,19 @@ the plain spinner (a local web call keeps its travelling dot, which claims nothi
 drawn in one write per frame: back to its first row with cursor-up, every row overwritten in place and erased
 to its end, and erase-down after the last row when the block got shorter. Every row is cut to the width so
 none wraps, and hide() takes the whole block off.
+
+A `footer` source (set by escwatch.during_turn while a turn runs with a message queue) adds rows under the line
+or the block: the queued messages and the input row (msgqueue.live_lines). They are part of the same frame, drawn
+and erased with it in one write, so streamed output above never tears them and a question (paused) or streamed
+text (suppressed) takes them off with the rest. refresh() redraws at once when a key changes them, instead of
+waiting for the next tick. Together the rows never take more than the terminal's height less two; the footer
+gives up its upper rows first, the input row last.
+
+The cursor is hidden while a frame is written, so it never flickers across the rows. Without a footer it stays
+hidden while the line shows and comes back when the line goes (hide). With one, the frame's last row is the input
+row and the same write ends by showing the cursor there, after the draft, so it sits where the typing goes, as it
+does at the idle prompt. That row is never wider than the terminal less one column, so the cursor never waits in
+the last column to wrap, and every frame and hide() start from it with "\\r" and cursor-up, exactly as before.
 """
 from __future__ import annotations
 
@@ -203,9 +216,13 @@ class StatusLine:
         self._anchor: float | None = None  # start of the current reply (set_anchor)
         self._last = ""  # the frame on screen, so an identical one is not written again
         self._height = 0  # rows on screen (more than one while the sub-agent block shows)
+        self._cursor = False  # the frame on screen ended by showing the cursor on its input row (footer)
         # the running sub-agents (subagent.StatusBoard): read without a lock on every frame, so it must
         # return a ready-made snapshot
         self.rows: Callable[[], Sequence[Row]] | None = None
+        # rows drawn under the line or block, (width, utf8, color) -> lines that fit the width: the message queue
+        # and the input row while a turn runs (escwatch.during_turn); called under the lock on every frame
+        self.footer: Callable[[int, bool, bool], list[str]] | None = None
         if self.enabled:
             atexit.register(self.close)
 
@@ -291,6 +308,20 @@ class StatusLine:
                 self._visible = False
                 self._height = 0
                 self._last = ""
+                self._cursor = False
+
+    def refresh(self) -> None:
+        """Redraw now if the line is on screen (a key changed the footer); never draws one that is not. Called
+        from the Esc watcher's thread: when the lock is busy (output is being written, or a question is being
+        set up and waits for that thread) it gives up rather than wait, and the next tick draws the change."""
+        if not self.enabled or not self.lock.acquire(blocking=False):
+            return
+        try:
+            if self._visible and self._phase != RECORD:
+                with contextlib.suppress(OSError, ValueError):
+                    self._draw()
+        finally:
+            self.lock.release()
 
     def erase_row_above(self) -> None:
         """After an input that ended with Enter while the line was showing (voice recording): the terminal's echo
@@ -334,10 +365,11 @@ class StatusLine:
         if self._phase == RECORD:
             self._draw_recording(width)
             return
+        foot = self._footer(width)
         if self._phase == AGENTS and self.rows is not None:
             rows = self._rows()
             if rows:
-                self._write(self._block(rows, width))
+                self._write(self._block(rows, width, len(foot)) + foot, cursor=bool(foot))
                 return
         now = self._clock()
         start = self._anchor if self._anchor is not None and self._phase in MODEL_PHASES else self._started
@@ -353,7 +385,18 @@ class StatusLine:
             used = cells(text)
             if self.color:
                 text = dim() + text + RESET
-        self._write([self._with_segments(text, used, width)])
+        self._write([self._with_segments(text, used, width)] + foot, cursor=bool(foot))
+
+    def _footer(self, width: int) -> list[str]:
+        """The footer's rows, the last ones kept when the terminal is too short for all of them."""
+        if self.footer is None:
+            return []
+        try:
+            lines = list(self.footer(width, self.utf8, self.color))
+        except Exception:  # noqa: BLE001 - a display extra must never break the status line
+            return []
+        room = max(1, shutil.get_terminal_size((80, 24)).lines - 3)  # the status line and a row to spare
+        return lines[-room:]
 
     def _with_segments(self, text: str, used: int, width: int) -> str:
         """`text` (`used` cells wide) followed by as many segments as fit in `width`."""
@@ -382,19 +425,27 @@ class StatusLine:
         up = self._height - 1 if self._visible else 0
         return "\r" + (f"\033[{up}A" if up > 0 else "")
 
-    def _write(self, lines: list[str]) -> None:
+    def _write(self, lines: list[str], cursor: bool = False) -> None:
         """Put `lines` on screen in one write, over whatever is there: each row overwritten in place and erased to
-        its end, then the rows of a taller block erased below. Unchanged frames are not written again."""
+        its end, then the rows of a taller block erased below. Unchanged frames are not written again. The cursor
+        is off while the frame is written; with `cursor` (the last row is the input row) the same write ends by
+        showing it again, at the end of that row, where the typing goes."""
         frame = "\n".join(lines)
-        if self._visible and frame == self._last:
+        if self._visible and frame == self._last and cursor == self._cursor:
             return
         shrunk = self._visible and self._height > len(lines)
-        self.stream.write(("" if self._visible else HIDE_CURSOR) + self._to_top()
-                          + (ERASE_END + "\n").join(lines) + (ERASE_DOWN if shrunk else ERASE_END))
+        self.stream.write(self._hide_cursor() + self._to_top()
+                          + (ERASE_END + "\n").join(lines) + (ERASE_DOWN if shrunk else ERASE_END)
+                          + (SHOW_CURSOR if cursor else ""))
         self.stream.flush()
         self._visible = True
         self._height = len(lines)
         self._last = frame
+        self._cursor = cursor
+
+    def _hide_cursor(self) -> str:
+        """The cursor off for the frame about to be written, unless it is off already."""
+        return HIDE_CURSOR if not self._visible or self._cursor else ""
 
     def _rows(self) -> Sequence[Row]:
         try:
@@ -402,9 +453,10 @@ class StatusLine:
         except Exception:  # noqa: BLE001 - a display extra must never break the status line
             return ()
 
-    def _block(self, rows: Sequence[Row], width: int) -> list[str]:
-        """One line per sub-agent, the segments after the first; never taller than the terminal allows."""
-        room = max(1, shutil.get_terminal_size((80, 24)).lines - 2)
+    def _block(self, rows: Sequence[Row], width: int, below: int = 0) -> list[str]:
+        """One line per sub-agent, the segments after the first; never taller than the terminal allows with
+        `below` footer rows under it."""
+        room = max(1, shutil.get_terminal_size((80, 24)).lines - 2 - below)
         shown = list(rows) if len(rows) <= room else list(rows)[:max(room - 1, 1)]
         now = self._clock()
         lines, first_used = [], 0
@@ -490,11 +542,12 @@ class StatusLine:
         text = text[:max(width - 3, 1)]
         dot = "\033[31m●\033[0m" if self.color else "●"
         clear = self._to_top() + (ERASE_DOWN if self._height > 1 else ERASE_END)
-        self.stream.write(("" if self._visible else HIDE_CURSOR) + clear + dot + " " + text)
+        self.stream.write(self._hide_cursor() + clear + dot + " " + text)
         self.stream.flush()
         self._visible = True
         self._height = 1
         self._last = ""
+        self._cursor = False
 
     def _ensure_thread(self) -> None:
         if self._thread is None and self._animate:

@@ -504,6 +504,14 @@ MODEL_ENV_PINNED = {
     "TINFOIL_PREFILL_CAPTURE_SET": {"compact"},
     "VLLM_WORKER_MULTIPROC_METHOD": {"spawn"},
     "VLLM_USE_BREAKABLE_CUDAGRAPH": {"1"},
+    # first seen in the config-registry layout (glm-5-3 and deepseek-v4-1-flash v0.0.15, 2026-12-02; reviewed
+    # then): HOME points at the container's own /home/model tmpfs; VLLM_CONFIDENTIAL_COMPUTE switches on the
+    # confidential-computing code paths of Tinfoil's vLLM build; SIDECAR_REQUEST_POLICY=strict is the request
+    # policy of Tinfoil's in-container sidecar at its strict setting. None can open a path out of the enclave
+    # (the container has no network) and none matches the logging, tracing or telemetry patterns above
+    "HOME": {"/home/model"},
+    "VLLM_CONFIDENTIAL_COMPUTE": {"1"},
+    "SIDECAR_REQUEST_POLICY": {"strict"},
 }
 
 # vLLM arguments. A name maps to None (a flag without a value) or to a check of its value that returns a
@@ -1010,3 +1018,89 @@ def check_deployment(predicate: dict, *, repo: str, tag: str, profile: str) -> s
                 "no network, secrets, keys or SSH, no request logging, known arguments only, salted KV offload")
     return (f"config {digest[:16]}… (bound to the measured kernel command line): the pinned websearch container, "
             "known secrets and environment only, no keys or SSH")
+
+
+# ------------------------------------------------------------------------------------------------
+# The config-registry layout (attestation/configlayout.py): the config is JSON, endorsed by Tinfoil's registry and
+# attested by the hardware itself (SEV-SNP HOST_DATA, TDX MRCONFIGID), rather than YAML inside a signed release.
+# It is mapped onto the strings the YAML reader yields and then held to the same profiles, after the few
+# settings only this layout has are checked here:
+#   security     {"include-config-in-attestation": true}, the switch that puts the config's hash into the
+#                attestation (and so the binding this layout relies on); nothing else is accepted
+#   cvm-version  <X.Y.Z>[+variant]@sha256:<manifest digest>, the runtime the registry endorses with the config;
+#                its X.Y.Z is held to the same minimum as before
+#   provenance   per container, checked against Sigstore by configlayout.verify_containers; no runtime effect
+#   user         per container: only 65534:65534 (nobody), which can only take privileges away
+#   drain_connections  shim: true or false, whether the shim lets open requests finish on shutdown
+#   a leading positional argument naming the model (vLLM's `serve <model>`), read as --model and held to the
+#                same measured-model-pack rule; a --model as well is refused
+V3_SECURITY = {"include-config-in-attestation": "true"}
+V3_USER = "65534:65534"
+_V3_CVM_RE = re.compile(r"^((0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3}))(\+[0-9a-z-]{1,40})?"
+                        r"@sha256:[0-9a-f]{64}$")
+
+
+def _as_strings(v, where: str = "config"):
+    """A JSON value as the YAML reader would have given it: every scalar a string (true/false, integers in
+    decimal). null and floating-point numbers are refused, since a YAML config never yields them here."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return v
+    if isinstance(v, list):
+        return [_as_strings(x, where) for x in v]
+    if isinstance(v, dict):
+        return {k: _as_strings(x, f"{where}.{k}") for k, x in v.items()}
+    raise ValueError(f"has a {'null' if v is None else type(v).__name__} value at {where[:80]}")
+
+
+def _v3_to_profile(config: dict) -> dict:
+    cfg = _as_strings(config)
+    sec = cfg.pop("security", None)
+    if sec != V3_SECURITY:
+        raise UnknownSetting(f"has the security settings {str(sec)[:80]!r}; only include-config-in-attestation: "
+                             "true is known")
+    m = _V3_CVM_RE.match(cfg.get("cvm-version", "")) if isinstance(cfg.get("cvm-version"), str) else None
+    if m is None:
+        raise ValueError(f"has no recognisable cvm-version ({str(cfg.get('cvm-version'))[:60]!r})")
+    cfg["cvm-version"] = m.group(1)
+    containers = cfg.get("containers")
+    if isinstance(containers, list):
+        for c in containers:
+            if not isinstance(c, dict):
+                continue
+            c.pop("provenance", None)
+            if "user" in c:
+                if c.pop("user") != V3_USER:
+                    raise UnknownSetting("runs a container as a user other than 65534:65534 (nobody)")
+            cmd = c.get("command")
+            if isinstance(cmd, list) and cmd and isinstance(cmd[0], str) and not cmd[0].startswith("--"):
+                if any(isinstance(t, str) and t.replace("_", "-").partition("=")[0] == "--model" for t in cmd):
+                    raise ValueError("names the model both as a positional argument and with --model")
+                c["command"] = ["--model", *cmd]
+    shim = cfg.get("shim")
+    if isinstance(shim, dict) and "drain_connections" in shim:
+        if shim.pop("drain_connections") not in ("true", "false"):
+            raise ValueError("has a shim drain_connections that is not true or false")
+    return cfg
+
+
+def check_registry_config(config: dict, *, identity: str, revision: str, profile: str) -> str:
+    """Check a registry-endorsed JSON config (already verified and hash-bound by configlayout) against the policy.
+    Returns a one-line summary or raises ConfigPolicyError."""
+    if profile not in PROFILES:
+        raise _refuse(identity, revision, f"has no policy profile {profile!r}")
+    try:
+        PROFILES[profile](_v3_to_profile(config))
+    except ConfigPolicyError:
+        raise
+    except UnknownSetting as e:
+        raise _refuse(identity, revision, str(e), unknown=True) from None
+    except ValueError as e:
+        raise _refuse(identity, revision, str(e)) from None
+    if profile == "vllm":
+        return ("one pinned vLLM container, no network, secrets, keys or SSH, no request logging, known arguments "
+                "only, salted KV offload")
+    return "the pinned websearch container, known secrets and environment only, no keys or SSH"

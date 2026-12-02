@@ -46,10 +46,10 @@ def test_incognito_tinfoil_backend_writes_nothing(empty_home, monkeypatch):
 
 
 def test_sigstore_trust_root_goes_to_the_temporary_directory_only(empty_home, tmp_path, monkeypatch):
-    sigstore_verify = pytest.importorskip("sigstore.verify")
-    real = sigstore_verify.Verifier.production.__func__
+    sigstore_models = pytest.importorskip("sigstore.models")
+    real = sigstore_models.ClientTrustConfig.production.__func__
     # offline: sigstore seeds the trust root from its embedded copy, through the same directory lookup
-    monkeypatch.setattr(sigstore_verify.Verifier, "production",
+    monkeypatch.setattr(sigstore_models.ClientTrustConfig, "production",
                         classmethod(lambda cls, offline=False: real(cls, offline=True)))
     tuf_dir = tmp_path / "tuf"
     tuf_dir.mkdir()

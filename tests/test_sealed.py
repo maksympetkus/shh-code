@@ -412,7 +412,7 @@ def host(url: str) -> str:
 def test_every_outbound_host_is_classified():
     from sigstore._internal import tuf as sigstore_tuf
 
-    needed = {host(nras.NRAS_URL), host(nras.JWKS_URL), host(dcap.PHALA_VERIFY_URL), host(tfa.KDS),
+    needed = {host(nras.NRAS_URL), host(nras.JWKS_URL), host(dcap.PCS), host(dcap.ROOT_CA_CRL_URL), host(tfa.KDS),
               host(provenance.GITHUB_API), host(provenance.GITHUB_PROXY), *tb.ROUTERS,
               host(sigstore_tuf.DEFAULT_TUF_URL)}
     assert needed == set(sealed.ALLOWED_HOSTS) - {"*.tinfoil.containers.tinfoil.dev"}

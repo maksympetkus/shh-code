@@ -86,7 +86,7 @@ def services(doc, *, latest=None):
                        latest_platform=latest_platform,
                        plain_line_release=lambda repo, like, http: latest_release(repo, http),
                        line_releases=lambda repo, top, http: [provenance.Release(top, None, "api.github.com")],
-                       dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok"),
+                       dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok", 20),
                        nras_verify=no_nras)
     svc.amd_chain = lambda product: tuple(x509.load_pem_x509_certificates(
         (FIX / f"amd_{product.lower()}_chain.pem").read_bytes()))

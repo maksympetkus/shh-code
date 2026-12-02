@@ -21,7 +21,7 @@ it always does, and the websearch attestation at the end gets the key through th
 
 What is asserted per run: the marker appears in no plaintext handed to TLS for any host, in no URL, header or
 body any HTTP library recorded, and in no plain-socket write; apart from the attestation evidence posted to
-NVIDIA's NRAS (and Phala, for TDX collateral), which carries only the nonce and hardware evidence, the only
+NVIDIA's NRAS, which carries only the nonce and hardware evidence, the only
 requests with a body went to the attested enclave host and that body was EHBP framing (binary, not JSON); and
 the model's reply came back verified.
 """
@@ -44,9 +44,8 @@ MARKER = "MARKER-" + os.urandom(8).hex()
 DROP_HEADERS = {"authorization", "proxy-authorization", "cookie", "x-api-key"}
 CONNECT_RE = re.compile(rb"^CONNECT ([^ ]+) HTTP/1\.[01]", re.M)
 # Attestation evidence that is posted as plaintext JSON by design and carries nothing of ours but the nonce:
-# the GPU evidence to NVIDIA's NRAS and (TDX enclaves) the quote to Phala for Intel's DCAP collateral.
-EVIDENCE_POSTS = {("nras.attestation.nvidia.com", "/v3/attest/gpu"),
-                  ("cloud-api.phala.network", "/api/v1/attestations/verify")}
+# the GPU evidence to NVIDIA's NRAS. (A TDX enclave's DCAP collateral comes from Intel PCS by GET, with no body.)
+EVIDENCE_POSTS = {("nras.attestation.nvidia.com", "/v3/attest/gpu")}
 REQUEST_LINE_RE = re.compile(rb"^(GET|POST|PUT|HEAD|DELETE|PATCH|OPTIONS) ([^ ]+) HTTP/1\.[01]\r\n", re.M)
 
 

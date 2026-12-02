@@ -130,11 +130,11 @@ def test_a_deep_jwks_is_refused():
     not_network(e.value)
 
 
-# ---------------------------------------------------------------- Phala, GitHub, Sigstore, the GitHub cache
+# ---------------------------------------------------------------- Intel PCS, GitHub, Sigstore, the GitHub cache
 
-def test_a_deep_phala_answer_is_refused():
-    with pytest.raises(dcap.DcapError, match="non-JSON") as e:
-        dcap._phala("00", client(lambda r: httpx.Response(200, content=DEEP.encode())))
+def test_a_deep_intel_pcs_answer_is_refused():
+    with pytest.raises(dcap.DcapError, match="malformed TCB info") as e:
+        dcap._signed_json(dcap._Reply(DEEP.encode(), httpx.Headers()), "tcbInfo", "TCB info")
     not_network(e.value)
 
 

@@ -1441,7 +1441,7 @@ class _NotAttested(Exception):
 def _scrub_backend(agent, model: str, label: str):
     """The attested backend for one scrub model (the agent's own when that is its model). Raises _NotAttested
     when it cannot be reached or attested; nothing has been sent to it then."""
-    from ..backends.base import BackendError, VerificationError
+    from ..backends.base import BackendError, VerificationError, model_text
 
     if model == agent.model:
         return agent.backend
@@ -1457,7 +1457,8 @@ def _scrub_backend(agent, model: str, label: str):
         if OUTDATED in text:  # a release this version cannot judge yet: said plainly, not as a failed check
             plain = text[text.index(OUTDATED):]
             raise _NotAttested(SCRUB_OUTDATED.format(model=model, plain=plain), plain) from None
-        raise _NotAttested(SCRUB_FAILED.format(model=model, why=f"attestation failed: {e}"),
+        # the refusal can reach the model (as the search's error); the dim note on screen (`why`) has it all
+        raise _NotAttested(SCRUB_FAILED.format(model=model, why=f"attestation failed: {model_text(e)}"),
                            f"attestation failed: {e}") from None
 
 

@@ -32,7 +32,7 @@ from .sessions import (
     WrongPassphrase,
     display_time,
 )
-from .toolcalls import parse_tool_calls
+from .toolcalls import UPDATE_MAX, one_line, parse_tool_calls, split_update
 from .tools import split_notes
 
 EXIT_OK, EXIT_USAGE = 0, 2
@@ -333,6 +333,25 @@ def _args_text(args) -> str:
     return _clip(args if isinstance(args, str) else json.dumps(args, ensure_ascii=False), 3)
 
 
+UPDATE_LEAD = "  ↳ "  # the model's update on a call, on the line above the call's own (as on screen, UI.model_update)
+
+
+def _call_lines(name: str, args, update: str = "") -> list[str]:
+    """A saved call as `sessions show` prints it: its update (toolcalls.UPDATE_PARAM) on a line of its own above
+    it, then the call with its arguments, the update left out of them as the live view leaves it out."""
+    if isinstance(args, str):  # a native call keeps its arguments as the JSON text the model sent
+        try:
+            loaded = json.loads(args)
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            args, update = split_update(loaded)
+    elif isinstance(args, dict) and not update:
+        args, update = split_update(args)
+    head = [f"{UPDATE_LEAD}{one_line(update, UPDATE_MAX)}"] if update else []
+    return head + [f"  → {name}({_args_text(args)})"]
+
+
 def _message_lines(msg: dict, names: dict, first_prompt: bool) -> list[str]:
     role, content = msg.get("role"), msg.get("content")
     text = content if isinstance(content, str) else json.dumps(content)
@@ -356,11 +375,11 @@ def _message_lines(msg: dict, names: dict, first_prompt: bool) -> list[str]:
             parsed = parse_tool_calls(text)
             if parsed.calls and not parsed.errors:
                 text = parsed.text
-                calls = [f"  → {c.name}({_args_text(c.arguments)})" for c in parsed.calls]
+                calls = [ln for c in parsed.calls for ln in _call_lines(c.name, c.arguments, c.update)]
         out = ["[assistant]", text] if text.strip() else ["[assistant]"]
         for c in msg.get("tool_calls") or []:
             fn = c.get("function") or {}
-            calls.append(f"  → {fn.get('name', '?')}({_args_text(fn.get('arguments', ''))})")
+            calls += _call_lines(str(fn.get("name", "?")), fn.get("arguments", ""))
         return out + calls + [""]
     if role == "tool":
         name = names.get(msg.get("tool_call_id"), "?")
@@ -446,6 +465,8 @@ def show_lines(s: LoadedSession, utf8: bool = False) -> list[str]:
         calls = [ln for ln in lines if ln.startswith("  → ")]
         if msg.get("role") == "assistant" and len(calls) >= 2:
             first = lines.index(calls[0])
+            if first >= 3 and lines[first - 1].startswith(UPDATE_LEAD):  # the first call's update opens the box
+                first -= 1
             out += lines[:first] + [start_line(len(calls), utf8=utf8)] + _barred(lines[first:-1], utf8)
             native = [c.get("id") for c in msg.get("tool_calls") or []]
             batch = _ShownBatch(len(calls), set(native) if native else None, utf8)

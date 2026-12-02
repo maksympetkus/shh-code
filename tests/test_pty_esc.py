@@ -115,7 +115,7 @@ def term(tmp_path):
 
     t = T()
     try:  # the child is killed even when it never gets as far as the prompt
-        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("›"))
+        t.pump(lambda s: "/help commands" in s and s.rstrip().endswith("\n\n›"))
         yield t
     finally:
         p.close(force=True)
@@ -138,7 +138,7 @@ def test_esc_stops_a_streaming_reply_and_the_prompt_works_again(term):
     term.send("\x1b")
     stopped = term.pump(lambda s: "interrupted (Esc)" in s)
     assert stopped - sent < 0.4, f"took {stopped - sent:.3f}s"
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "t30 " not in term.text()  # the stream really stopped
     term.send("\x1b")  # Esc at the prompt belongs to the line editor; it interrupts nothing
     term.send("\x15hello again\r")
@@ -168,7 +168,7 @@ def test_esc_at_a_permission_question_answers_no_and_does_not_interrupt(term):
     term.send("\x1b[D")  # an arrow key is ignored
     term.send("\x1b")  # Esc answers no, at once
     term.pump(lambda s: "denied" in s.lower())
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "interrupted (Esc)" not in term.text() and "AFTER-TOOL" not in term.text()
     term.send("ok then\r")
     term.pump(lambda s: "QUICK-THEN" in s)
@@ -179,12 +179,12 @@ def test_yes_at_a_permission_question_still_works_and_ctrl_c_there_cancels(term)
     term.pump(lambda s: "Allow" in s and asked(s))
     term.send("y\r")
     term.pump(lambda s: "AFTER-TOOL" in s)
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     term.send("runbash\r")
     term.pump(lambda s: asked(s, times=2))
     term.send("\x03")  # Ctrl-C at the question cancels the whole turn, as before
-    term.pump(lambda s: "Cancelled" in s or "interrupted by" in s.lower() or s.rstrip().endswith("›"))
-    term.pump(lambda s: s.rstrip().endswith("›"))
+    term.pump(lambda s: "Cancelled" in s or "interrupted by" in s.lower() or s.rstrip().endswith("\n\n›"))
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "interrupted (Esc)" not in term.text()
     term.send("fine\r")
     term.pump(lambda s: "QUICK-FINE" in s)

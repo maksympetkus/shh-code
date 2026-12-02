@@ -237,8 +237,10 @@ class WebsearchEnclave:
             if not self.incognito:
                 svc = tfa.Services(http=http, now=self._clock)
             else:
-                dsse = functools.partial(provenance.sigstore_verify_dsse, tuf_dir=provenance.ephemeral_trust_dir())
-                svc = tfa.Services(http=http, now=self._clock, dsse=dsse)
+                tuf_dir = provenance.ephemeral_trust_dir()
+                dsse = functools.partial(provenance.sigstore_verify_dsse, tuf_dir=tuf_dir)
+                svc = tfa.Services(http=http, now=self._clock, dsse=dsse,
+                                   trusted_root=functools.partial(provenance.sigstore_trusted_root, tuf_dir=tuf_dir))
         elif isinstance(self._services, tfa.Services):
             svc = self._services
         else:

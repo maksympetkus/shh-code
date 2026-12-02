@@ -89,7 +89,7 @@ def test_a_certificate_failure_is_never_a_network_failure():
     assert e.network is False and not tfa._network_failure(e)
 
 
-# ---------------------------------------------------------------- NRAS, Phala, AMD KDS
+# ---------------------------------------------------------------- NRAS, Intel PCS, AMD KDS
 
 def payload():
     return json.dumps({"nonce": NONCE, "evidence_list": [{"evidence": "x"}]})
@@ -119,9 +119,10 @@ def test_nras_bad_answer_is_not_a_network_failure():
 
 
 @pytest.mark.parametrize("status, network", [(503, True), (500, False)])
-def test_phala_status(status, network):
+def test_intel_pcs_status(status, network):
     with pytest.raises(dcap.DcapError, match=f"HTTP {status}") as e:
-        dcap._phala("00", client(lambda r: httpx.Response(status)))
+        dcap._get(dcap.QE_IDENTITY_URL, client(lambda r: httpx.Response(status)), "QE identity",
+                  dcap.JSON_TYPES, dcap.MAX_JSON)
     assert e.value.network is network
 
 

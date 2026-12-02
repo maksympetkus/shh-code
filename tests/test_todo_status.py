@@ -88,11 +88,9 @@ def test_status_variants_widest_first():
     assert seg_texts(status_variants(six(), 1.0, 1, utf8=False))[-1] == "> 3/6"
 
 
-def draw(width, *, queue=None, todos=None, elapsed=252.0, calls=23, last=""):
+def draw(width, *, todos=None, elapsed=252.0, calls=23, last=""):
     line = StatusLine(io.StringIO(), enabled=True, color=False, utf8=True)
     line.set_segment("todo", lambda: status_variants(todos or six(), elapsed, calls, last), first=True)
-    if queue is not None:  # escwatch sets the queue first when a turn starts, so it is in front
-        line.set_segment("queue", lambda: queue, first=True)
     base = "⠋ Waiting for response… 3s"
     return line._with_segments(base, len(base), width)
 
@@ -107,12 +105,17 @@ def test_status_line_fits_the_width(width, expect):
     assert draw(width) == expect and len(draw(width)) <= width
 
 
-def test_queue_stays_visible_before_the_todo_segment():
-    queue = [[("queued · 1: and the docs", None)], [("queued · 1", None)]]
-    wide = draw(140, queue=queue)
-    assert wide.index("queued · 1: and the docs") < wide.index("▸ 3/6")
-    narrow = draw(45, queue=queue)
-    assert "queued · 1" in narrow and "▸" not in narrow
+def test_the_queue_is_drawn_below_and_leaves_the_todo_segment_its_room(monkeypatch):
+    from shh_code.msgqueue import live_lines
+
+    monkeypatch.setenv("COLUMNS", "71")
+    line = StatusLine(io.StringIO(), enabled=True, color=False, utf8=True, animate=False, animations=False)
+    line.set_segment("todo", lambda: status_variants(six(), 252.0, 23, ""), first=True)
+    line.footer = lambda width, utf8, color: live_lines(["and the docs"], "", width, utf8=utf8, color=color)
+    line.set("wait")
+    shown = line._last.split("\n")
+    assert shown[0].endswith("· ▸ 3/6 Add tests · 4m 12s · 23 calls") and "queued" not in shown[0]
+    assert shown[1:] == ["  queued › and the docs", "› "]
 
 
 # ---------------------------------------------------------------- fallback without a list

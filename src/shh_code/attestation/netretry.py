@@ -1,7 +1,7 @@
 """Short retries for the network fetches that attestation depends on.
 
-Startup talks to several services before the first prompt: AMD's KDS, NVIDIA's NRAS and JWKS, Phala's
-DCAP collateral, GitHub (or Tinfoil's GitHub proxy), the Sigstore TUF repository and the enclave's own
+Startup talks to several services before the first prompt: AMD's KDS, NVIDIA's NRAS and JWKS, Intel's
+DCAP collateral (PCS), GitHub (or Tinfoil's GitHub proxy), the Sigstore TUF repository and the enclave's own
 attestation endpoint. Any of them can drop a connection or answer 429/5xx for a moment, and a one-off
 blip should not end the run. fetch() therefore tries a request up to three times, waiting 0.5 s and then
 1.5 s, but only when no answer arrived at all (the connection could not be made) or the answer was
@@ -35,7 +35,7 @@ BUSY_STATUSES = frozenset({429, 502, 503, 504})
 
 
 class Unanswered:
-    """Mixin for the errors of the services an attestation asks (GitHub, AMD KDS, NVIDIA NRAS, Phala):
+    """Mixin for the errors of the services an attestation asks (GitHub, AMD KDS, NVIDIA NRAS, Intel PCS):
     `network` is True only when every failure behind the error was an unreachable or busy answer (no
     connection, a timeout, BUSY_STATUSES), never a certificate that does not verify or a reply that is wrong.
     Only the backend's search for a host on a newer release reads it, to pass over a host it could not

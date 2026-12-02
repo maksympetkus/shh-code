@@ -26,6 +26,13 @@ SCRIPT = ESC_SCRIPT.replace(
 CPR = b"\x1b[6n"  # a cursor position request
 MENU_ROW = re.compile(r"^ +\S+ {2,}\S")  # a suggestion and its description, as the menu shows them
 
+
+def live_input_row(rows: list[str], i: int) -> bool:
+    """Whether rows[i] is the input row drawn while a turn runs (msgqueue.live_lines), not the prompt: it looks
+    the same, "›" and what is typed, but the status line or a queued row is right above it."""
+    above = rows[i - 1] if i > 0 else ""
+    return "esc to interrupt" in above or "interrupting…" in above or above.startswith("  queued ")
+
 # as _run() does with the startup model list, which /model then completes
 SCRIPT = SCRIPT.replace("sys.exit(cli.repl(", "cli._remember_models(['fake-model', 'other-model'])\nsys.exit(cli.repl(")
 assert SCRIPT.count("GOT") == 1 and "_remember_models" in SCRIPT
@@ -114,15 +121,17 @@ def spawn(tmp_path):
                     self.feed()
 
             def prompt_row(self):
-                rows = [r.rstrip() for r in screen.display if r.startswith("› ")]
-                return rows[-1] if rows else None
+                rows = self.lines()
+                found = [r for i, r in enumerate(rows) if r.startswith("›") and not live_input_row(rows, i)]
+                return found[-1] if found else None
 
             def menu_rows(self):
                 return [i for i, r in enumerate(self.lines()) if MENU_ROW.match(r)]
 
             def prompt_index(self):
                 """The screen row of the prompt line (the last row starting with the prompt mark)."""
-                found = [i for i, r in enumerate(self.lines()) if r.startswith("›")]
+                rows = self.lines()
+                found = [i for i, r in enumerate(rows) if r.startswith("›") and not live_input_row(rows, i)]
                 return found[-1] if found else None
 
         t = T()

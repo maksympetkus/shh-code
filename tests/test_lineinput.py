@@ -227,7 +227,7 @@ def test_pty_long_line_and_continuation_keep_every_row(tmp_path, editor):
                 pass
         p.send("\r")
         # wait for the next prompt: typed during the turn, the Enter would only be a space in the type-ahead
-        pump(lambda d: any("TURN1" in r for r in d) and [r.rstrip() for r in d if r.strip()][-1] == "›")
+        pump(lambda d: any("TURN1" in r for r in d) and "\n".join(r.rstrip() for r in d).rstrip().endswith("\n\n›"))
         p.send("first row\\\r")
         pump(lambda d: any(r.startswith("… ") for r in d))
         p.send("second row\r")

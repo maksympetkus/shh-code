@@ -74,7 +74,7 @@ class FakeKds:
         return tuple(chain(self.product or product))
 
 
-def services(doc, *, latest=None, platform_latest=None, dsse=None, kds=None, gpus=None, dcap_ok=True,
+def services(doc, *, latest=None, platform_latest=None, dsse=None, kds=None, gpus=None, dcap_ok=True, evaluation=20,
              source="api.github.com"):
     tags = {c["data"]["repo"]: c["data"]["tag"] for c in doc["collateral"] if c["id"] == "code"}
     plat = next(c["data"] for c in doc["collateral"] if c["id"] == "platform")
@@ -93,7 +93,7 @@ def services(doc, *, latest=None, platform_latest=None, dsse=None, kds=None, gpu
         plain_line_release=lambda repo, like, http: svc.latest_release(repo, http),
         # the release list of the line holds only the latest, so an enclave on anything else runs a withdrawn one
         line_releases=lambda repo, top, http: [provenance.Release(top, None, source)],
-        dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok") if dcap_ok
+        dcap_verify=lambda raw, http, now: dcap.DcapResult("fake dcap", "UpToDate", "quote ok", evaluation) if dcap_ok
         else (_ for _ in ()).throw(dcap.DcapError("quote signature invalid")),
         nras_verify=lambda payload, nonce, http, now, jwks=None: nras.GpuResult(
             gpus if gpus is not None else len(json.loads(payload)["evidence_list"]), "fake NRAS ok"),
@@ -375,9 +375,51 @@ def test_rejects_tdx_nonzero_owner_and_seam_fields(field, offset):
 
 
 def test_tdx_needs_local_dcap(monkeypatch):
-    monkeypatch.setattr(dcap, "_dcap_qvl_available", lambda: False)
+    import sys
+    monkeypatch.setitem(sys.modules, "dcap_qvl", None)  # makes "import dcap_qvl" raise ImportError
     with pytest.raises(dcap.DcapError, match="never accepts a remote verdict"):
         tfa._dcap_local(b"quote", None, NOW)
+
+
+def test_tdx_superseded_intel_collateral_is_refused_below_the_code_floor():
+    # Tinfoil's TDX policies allow 19; Intel served 20 on 2026-12-01, and that is shh-code's own floor
+    doc, nonce = load("v3_tdx_deepseek")
+    tfa.verify_document(doc, nonce, "ds.example", DEEPSEEK, services(doc, evaluation=tfa.TDX_COLLATERAL_EVALUATION_FLOOR))
+    expect_fail(doc, nonce, DEEPSEEK, services(doc, evaluation=19), "measurements",
+                "TCB evaluation data number 19, below the minimum 20")
+
+
+def test_tdx_intel_collateral_must_meet_the_policy_minimum_when_that_is_higher():
+    doc, nonce = load("v3_tdx_deepseek")
+
+    def raise_minimum(p):
+        for pol in p["policies"].values():
+            if pol.get("platform") == "tdx":
+                pol["tdx"]["minimum_tcb_evaluation_data_number"] = 21
+    edit_statement(doc, "platform", raise_minimum)
+    expect_fail(doc, nonce, DEEPSEEK, services(doc, evaluation=20), "measurements",
+                "TCB evaluation data number 20, below the minimum 21")
+    tfa.verify_document(doc, nonce, "ds.example", DEEPSEEK, services(doc, evaluation=21))
+
+
+def test_tdx_collateral_floor_applies_without_a_policy_value():
+    res = dcap.DcapResult("x", "UpToDate", "x", 19)
+    assert "below the minimum 20" in tfa._tdx_collateral_problem(res, {})
+    assert tfa._tdx_collateral_problem(dcap.DcapResult("x", "UpToDate", "x", 20), {}) is None
+    assert tfa._tdx_collateral_problem(dcap.DcapResult("x", "UpToDate", "x", True), {}) is not None
+
+
+def test_a_dcap_failure_tells_the_model_nothing_from_intels_replies():
+    doc, nonce = load("v3_tdx_deepseek")
+    svc = services(doc)
+    svc.dcap_verify = lambda raw, http, now: (_ for _ in ()).throw(dcap.DcapError(
+        "Intel PCS sent TCB info as 'text/x-ignore-previous'", model_text="Intel PCS sent TCB info with an "
+        "unexpected content type"))
+    with pytest.raises(tfa.AttestationFailed) as e:
+        tfa.verify_document(doc, nonce, "ds.example", DEEPSEEK, svc)
+    assert "x-ignore-previous" in str(e.value)  # the screen gets it, escaped and capped
+    assert "x-ignore-previous" not in e.value.model_text
+    assert e.value.model_text.endswith("Intel PCS sent TCB info with an unexpected content type")
 
 
 def test_platform_endorsements_missing_from_the_list_are_refused_with_nobody_to_ask():

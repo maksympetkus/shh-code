@@ -120,6 +120,8 @@ _LINE_ESCAPES = {**_ESCAPES, ord("\n"): "\\n", ord("\t"): "\\t"}
 # switch bold on. The UI methods take a Marked text as it is (a plain str is sanitised as always) and ink() turns
 # the marks into bold on a colour terminal, or drops them (NO_COLOR, not a terminal). Being ASCII, a mark counts as
 # one cell where rows are measured, so a row with bold in it breaks a cell early, never late.
+UPDATE_MARK, UPDATE_MARK_ASCII = "↳", "->"  # in front of the model's update on a tool call (UI.model_update)
+
 BOLD_ON, BOLD_OFF = "\x0e", "\x0f"
 BOLD_END = "\033[22m"  # normal intensity: ends bold and keeps the colour
 
@@ -752,6 +754,11 @@ class UI:
 
     def tool(self, text: str) -> None:
         self.line(f"{call_marker(self.utf8) if self.box_prefix else '●'} {text}", "cyan")
+
+    def model_update(self, text: str) -> None:
+        """The model's update on a tool call (toolcalls.UPDATE_PARAM; already one clean line, cut): dim and indented,
+        on the line just above that call's own line, behind the batch bar while a batch is open."""
+        self.line(f"  {UPDATE_MARK if self.utf8 else UPDATE_MARK_ASCII} {text}", "dim")
 
     def success(self, text: str) -> None:
         self.line(text, "green")

@@ -307,7 +307,9 @@ def pty(tmp_path):
                 raise AssertionError("timed out; screen:\n" + self.text())
 
             def at_prompt(self, s=None):
-                return self.last_row() == "›"
+                # the idle prompt has a blank row above it; the input row drawn while a turn runs has the
+                # status line there (msgqueue.live_lines)
+                return self.text().rstrip().endswith("\n\n›")
 
             def send(self, s):
                 p.send(s)

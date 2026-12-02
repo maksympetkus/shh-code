@@ -2,8 +2,21 @@
 
 The Esc watcher (escwatch.py) already reads the keyboard while a turn runs. With a queue attached, Enter there no
 longer turns into a space: it puts the line typed so far (the draft) on this queue. Up-arrow on an empty draft
-takes the last queued entry back into the draft to edit (Ctrl-U then removes it), and Ctrl-X clears the queue.
-The status line shows the draft and the queue dimmed ("queued · 2: <first line…>").
+takes the last queued entry back into the draft to edit, Ctrl-U on an empty draft removes the last entry (on a
+draft it clears the draft, as before), and Ctrl-X clears the queue.
+
+On screen (live_lines, drawn by status.StatusLine under the status line or the sub-agent rows, in the same write):
+every queued entry on a dim row of its own, oldest first, then an input row that looks like the idle prompt
+("› " and the draft; StatusLine shows the cursor at its end, where the typing goes):
+
+    ⠋ Waiting for response… 12s · esc to interrupt
+      queued › fix the failing test too
+      queued › and update the docs ⏎ both files
+    › also che
+
+Rows are cut to the width with "…" (the input row keeps the end of the draft, where the typing is), line breaks
+show as "⏎", and at most MAX_SHOWN rows of queue show, the oldest folded into "+N more". The rows go as soon as
+a question takes the terminal (the watcher is paused then) and when the turn ends.
 
 Delivery (Agent.deliver_queued, cli._repl_loop):
 - plain messages go to the model at the next safe point: after a tool round's results are in the history and
@@ -27,7 +40,13 @@ import collections
 import threading
 from collections.abc import Callable
 
+from .activity import cells, cut, dim, fold_ascii
+
 MAX_ENTRIES = 50
+MAX_SHOWN = 5  # queue rows on screen at most; with more, the first says how many older ones are left out
+PROMPT, PROMPT_ASCII = "›", ">"  # the idle prompt's marker (cli._repl_loop), so the input row looks like it
+BREAK, BREAK_ASCII = " ⏎ ", " | "  # a line break inside a queued message or the draft
+BOLD, RESET = "\033[1m", "\033[0m"
 SENT_HEAD = "[Sent while you were working]"
 SENT_HEAD_MANY = "[Sent while you were working: {n} messages, in the order typed]"
 
@@ -45,10 +64,52 @@ def delivery_text(messages: list[str]) -> str:
     return f"{SENT_HEAD_MANY.format(n=len(messages))}\n\n{body}"
 
 
-def first_line(text: str, limit: int = 40) -> str:
-    line = text.strip().split("\n", 1)[0]
-    more = "\n" in text.strip() or len(line) > limit
-    return (line[:limit].rstrip() + "…") if more else line
+def shown_text(messages: list[str]) -> str:
+    """What the screen shows of a delivery (ui.user_message): the messages as typed, a blank line between them,
+    without the head and numbers the model gets (delivery_text), so the scrollback reads like any message."""
+    return "\n\n".join(messages)
+
+
+def one_line(text: str, utf8: bool = True) -> str:
+    """`text` on one row: line breaks shown as BREAK, tabs as a space, other control characters dropped."""
+    rows = text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ").split("\n")
+    flat = (BREAK if utf8 else BREAK_ASCII).join(rows)
+    flat = "".join(ch for ch in flat if not (ord(ch) < 0x20 or 0x7F <= ord(ch) < 0xA0))
+    return flat if utf8 else fold_ascii(flat)
+
+
+def live_lines(queued: list[str], draft: str, width: int, *, utf8: bool = True, color: bool = True,
+               cap: int = MAX_SHOWN) -> list[str]:
+    """The rows under the status line while a turn runs: one dim "  queued › <entry>" row per queued entry,
+    oldest first (past `cap` rows the oldest fold into "  queued · +N more"), then the input row, "› <draft>".
+    Every row fits in `width` cells; the input row keeps the end of a long draft."""
+    width = max(width, 1)
+    more, sep = ("…", " · ") if utf8 else ("...", " - ")
+    mark = PROMPT if utf8 else PROMPT_ASCII
+    shade = dim() if color else ""
+    end = RESET if color else ""
+    rows = []
+    shown = queued if len(queued) <= cap else queued[len(queued) - max(cap - 1, 0):]
+    if len(shown) < len(queued):
+        rows.append(shade + cut(f"  queued{sep}+{len(queued) - len(shown)} more", width, more) + end)
+    for entry in shown:
+        rows.append(shade + cut(f"  queued {mark} {one_line(entry.strip(), utf8)}", width, more) + end)
+    text = one_line(draft, utf8)
+    room = width - cells(mark) - 1
+    if room <= 0:
+        text = ""
+    elif cells(text) > room:  # the end of the draft is where the typing is
+        tail, used = [], cells(more)
+        for ch in reversed(text):
+            if used + cells(ch) > room:
+                break
+            tail.append(ch)
+            used += cells(ch)
+        text = (more + "".join(reversed(tail))) if room > cells(more) else ""
+    head = (BOLD + mark + RESET) if color else mark
+    # "› " even with nothing typed, so the cursor goes after the space, as at the prompt (unless it is too narrow)
+    rows.append(head + f" {text}" if room >= 0 else head)
+    return rows
 
 
 class MessageQueue:
@@ -101,14 +162,3 @@ class MessageQueue:
         with self._lock:
             items, self._items = self._items, []
             return items
-
-    def segment(self, utf8: bool = True) -> str:
-        """The status-line text: "queued · 2: <first line of the last entry…>" ("" when empty)."""
-        items = self.entries()
-        if not items:
-            return ""
-        sep = " · " if utf8 else " - "
-        text = first_line(items[-1])
-        if not utf8:
-            text = text.replace("…", "...")
-        return f"queued{sep}{len(items)}: {text}"

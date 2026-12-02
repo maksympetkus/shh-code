@@ -385,7 +385,7 @@ def test_attestation_format_change():
     doc, nonce = load("v3_snp_glm")
     doc["format"] = "https://tinfoil.sh/predicate/attestation/v4"
     bad = expect_fail(doc, nonce, GLM, services(doc), "document format and nonce",
-                      "Tinfoil changed its attestation format (https://tinfoil.sh/predicate/attestation/v4)")
+                      "Tinfoil changed its attestation format ('https://tinfoil.sh/predicate/attestation/v4')")
     assert "Update shh-code" in bad.detail
 
 

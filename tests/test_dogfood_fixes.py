@@ -44,13 +44,13 @@ def test_one_line_over_the_preview_is_shown_rather_than_counted(tmp_path):
 
 def test_auto_compaction_retries_once_the_conversation_is_long_enough(tmp_path):
     agent, b, out = make_compact(tmp_path, answers())
-    agent.usage.window, agent.compact_threshold = 8600, 0.5  # the system prompt alone is about 3.6K tokens
+    agent.usage.window, agent.compact_threshold = 9400, 0.5  # the system prompt alone is about 4K tokens
     assert agent.run_turn("first question").ok
     agent.history[1]["content"] += "x" * 20000  # one huge turn: over the threshold, but nothing to cut yet
     assert agent._auto_compact() is None
     assert "too short to compact" in out.getvalue()
     assert agent.run_turn("second question").ok  # the context has not grown 10 %, but now there is a cut
-    assert out.getvalue().count("Compacted ") == 1 and agent.context_tokens() < 4300
+    assert out.getvalue().count("Compacted ") == 1 and agent.context_tokens() < 4700
 
 
 def test_the_pool_says_when_a_model_session_is_live():

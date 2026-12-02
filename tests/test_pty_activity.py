@@ -83,7 +83,7 @@ def test_animation_keeps_prompt_and_wrapped_input_intact(tmp_path):
         pump(lambda d: any("TURN1" in r for r in d))
         assert saw_lock, "the animation was never drawn during the turn"
         # type at the prompt, not into the gap before it (type-ahead has its own test in test_pty_prompt.py)
-        pump(lambda d: any(r.rstrip() == "›" for r in d))
+        pump(lambda d: "\n".join(r.rstrip() for r in d).rstrip().endswith("\n\n›"))  # not the busy input row
         long = "a" * 100 + "b" * 100
         for ch in long:  # typed key by key so readline redraws as the line wraps
             p.send(ch)

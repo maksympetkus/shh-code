@@ -502,16 +502,14 @@ def test_incognito_cache_salt_is_random_and_in_memory(empty_home):
 def test_incognito_backend_setup_writes_nothing_under_home(empty_home, monkeypatch):
     home, tmp = empty_home
     from sigstore._internal import tuf as sigstore_tuf
-    from sigstore.verify import Verifier
-
-    def fake_production(*, offline=False):
+    def fake_production():
         # what the real TUF client does on first use: create its data and cache dirs and write the trust root
         data, cache = sigstore_tuf._get_dirs("https://tuf-repo-cdn.sigstore.dev")
         for d in (data, cache):
             d.mkdir(parents=True, exist_ok=True)
             (d / "root.json").write_text("{}")
-        return object()
-    monkeypatch.setattr(Verifier, "production", staticmethod(fake_production))
+        return object(), object()
+    monkeypatch.setattr(provenance, "_production_trust", fake_production)
     monkeypatch.setattr(provenance, "_verifiers", {})
 
     def fake_verify(doc, nonce, host, spec, svc):
@@ -540,9 +538,29 @@ def test_incognito_backend_setup_writes_nothing_under_home(empty_home, monkeypat
 
 
 def test_production_verifier_without_incognito_uses_sigstore_defaults(monkeypatch):
-    from sigstore.verify import Verifier
+    from sigstore.models import ClientTrustConfig
     calls = []
-    monkeypatch.setattr(Verifier, "production", staticmethod(lambda **k: calls.append(1) or object()))
+
+    class Config:
+        trusted_root = object()
+    monkeypatch.setattr(ClientTrustConfig, "production", staticmethod(lambda **k: calls.append(1) or Config()))
     monkeypatch.setattr(provenance, "_verifiers", {})
+    monkeypatch.setattr("sigstore.verify.Verifier.__init__", lambda self, *, trusted_root: None)
     v = provenance._production_verifier(None)
     assert provenance._production_verifier(None) is v and calls == [1]  # refreshed once per run
+    # the trusted root and the verifier come from the same refresh
+    assert provenance.sigstore_trusted_root(None) is Config.trusted_root and calls == [1]
+
+
+def test_production_trust_uses_sigstores_public_api_offline():
+    """_production_trust builds the Verifier on ClientTrustConfig's trusted root (sigstore's public API), as
+    Verifier.production does; checked against sigstore's embedded root, with no network."""
+    from sigstore.models import ClientTrustConfig, TrustedRoot
+    from sigstore.verify import Verifier
+    cfg = ClientTrustConfig.production(offline=True)
+    assert isinstance(cfg.trusted_root, TrustedRoot)
+    import inspect
+    src = inspect.getsource(provenance._production_trust)
+    assert "ClientTrustConfig.production()" in src and "Verifier(trusted_root=root)" in src
+    assert "._trusted_root" not in inspect.getsource(provenance)
+    assert isinstance(Verifier(trusted_root=cfg.trusted_root), Verifier)

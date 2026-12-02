@@ -23,7 +23,8 @@ Other keys typed during a turn are kept (Backspace, Ctrl-U and Ctrl-W edit them;
 other control keys and escape sequences are dropped) and become the start of the next prompt
 (lineinput.set_prefill): the default text of the prompt_toolkit prompt (ptkinput.py), or on the readline
 fallback readline's pre-input hook. Without a readline that has the hook the text is dropped and a note says
-so.
+so. With a message queue attached (msgqueue.py) Enter queues the draft instead, and the draft and the queue are
+drawn under the status line (live_lines, StatusLine.footer), redrawn as each key arrives (on_change).
 
 While voice speaks a reply and nothing has been typed ahead yet, Space, + and - and the Left and Right arrows
 are playback keys instead (speechkeys.py: pause, speed, repeat, skip); from the first other character on,
@@ -53,6 +54,7 @@ HINT = "esc to interrupt"
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 UP_KEYS = (b"\x1b[A", b"\x1bOA")  # with a message queue: take the last queued entry back to edit
 CLEAR_QUEUE = "\x18"  # Ctrl-X: clear the message queue
+KILL_LINE = "\x15"  # Ctrl-U: clears the draft; on an empty draft, with a queue, removes the last queued entry
 PROMPT_GRACE = 0.2  # keys arriving this soon after a question is shown are type-ahead, never its answer
 
 ESC, TEXT, SEQ = "esc", "text", "seq"  # parser events
@@ -206,9 +208,9 @@ class TypeAhead:
         """Put `text` back as the draft (a queued entry taken back to edit)."""
         self._chars = list(text[:self.limit])
 
-    def tail(self, limit: int = 30) -> str:
-        text = "".join(self._chars).replace("\n", " ")
-        return text if len(text) <= limit else "…" + text[-limit:]
+    def text(self) -> str:
+        """The draft as it stands, line breaks included (what the input row shows)."""
+        return "".join(self._chars)
 
 
 def _speech_key(kind: str, value) -> bool:
@@ -272,6 +274,7 @@ class EscWatcher:
         self.fired = False
         self.typeahead = TypeAhead()
         self.queue: Any = None  # a msgqueue.MessageQueue: Enter then queues the draft (cli.repl attaches it)
+        self.on_change: Callable[[], None] | None = None  # after keys that change what live_lines shows
         self.grace = PROMPT_GRACE
         self._saved = None  # the terminal settings at start(), put back on pause and stop
         self._cbreak = None
@@ -301,19 +304,16 @@ class EscWatcher:
             return ""
         return "interrupting…" if self.fired else HINT
 
-    def queue_segment(self) -> list[list[tuple[str, str | None]]]:
-        """The status-line segment for typing during a turn, dimmed: the draft and what is queued, widest variant
-        first ("› fix the… · queued · 2: and the docs"), down to "queued · 2" on a narrow line."""
+    def live_lines(self, width: int, utf8: bool = True, color: bool = True) -> list[str]:
+        """The rows under the status line while Esc is watched for, with a queue attached: each queued entry,
+        then the input row with the draft (msgqueue.live_lines). Nothing while a question has the terminal (the
+        watcher is paused then), so it is plain that typing goes to the question."""
         q = self.queue
         if q is None or self._state != _RUNNING:
             return []
-        draft = "" if self.typeahead.empty else f"› {self.typeahead.tail()}"
-        queued, n = q.segment(), len(q)
-        full = " · ".join(x for x in (draft, queued) if x)
-        if not full:
-            return []
-        short = f"queued · {n}" if n else f"› {self.typeahead.tail(12)}"
-        return [[(full, None)], [(short, None)]] if short != full else [[(full, None)]]
+        from .msgqueue import live_lines
+
+        return live_lines(q.entries(), self.typeahead.text(), width, utf8=utf8, color=color)
 
     # ------------------------------------------------------------- terminal
 
@@ -432,11 +432,12 @@ class EscWatcher:
                         self._state = _RUNNING
                         self._cond.notify_all()
 
-    def ask(self, prompt: str, out=None) -> str:
+    def ask(self, prompt: str, out=None, *, limit: int = 80, esc: str = "n") -> str:
         """A short answer (y/n/a) read key by key instead of through readline, so that Esc can mean "no":
-        a lone Esc returns "n" at once. Enter returns what was typed, Backspace and Ctrl-U edit it, Ctrl-D
-        on an empty answer raises EOFError, and Ctrl-C raises KeyboardInterrupt as it does at any prompt
-        (the terminal keeps ISIG). Arrow keys and other sequences are ignored."""
+        a lone Esc returns `esc` ("n") at once; at most `limit` characters are taken. Enter returns what was
+        typed, Backspace and Ctrl-U edit it, Ctrl-D on an empty answer raises EOFError, and Ctrl-C raises
+        KeyboardInterrupt as it does at any prompt (the terminal keeps ISIG). Arrow keys and other sequences
+        are ignored."""
         import sys
 
         out = out or sys.stdout
@@ -452,7 +453,7 @@ class EscWatcher:
                 out.write(prompt)
                 out.flush()
                 self.drain()  # anything that arrived while the question was being drawn
-                return self._read_answer(out, self.clock() + self.grace)
+                return self._read_answer(out, self.clock() + self.grace, limit=limit, esc=esc)
             finally:
                 if attrs is not None:
                     with contextlib.suppress(OSError, self.termios.error):
@@ -485,7 +486,7 @@ class EscWatcher:
                 pasted = i + 1 < len(events) and events[i + 1] == (SEQ, PASTE_END)
                 self._text(value, pasted, keys=False)
 
-    def _read_answer(self, out, fresh_after: float = 0.0) -> str:
+    def _read_answer(self, out, fresh_after: float = 0.0, *, limit: int = 80, esc: str = "n") -> str:
         """The answer, from keys pressed from `fresh_after` on; earlier ones go to the type-ahead."""
         parser = EscParser(self.timeout)
         typed: list[str] = []
@@ -512,7 +513,7 @@ class EscWatcher:
                 continue
             for kind, value in events:
                 if kind == ESC:
-                    return done("n")
+                    return done(esc)
                 if kind != TEXT:
                     continue
                 for ch in value:
@@ -528,7 +529,7 @@ class EscWatcher:
                     elif ch == "\x15":
                         out.write("\b \b" * len(typed))
                         typed.clear()
-                    elif ord(ch) >= 0x20 and len(typed) < 80:
+                    elif ord(ch) >= 0x20 and len(typed) < limit:
                         typed.append(ch)
                         out.write(ch)
                 out.flush()
@@ -626,6 +627,11 @@ class EscWatcher:
                         self.typeahead.set(last)
             elif kind == SEQ and self.typeahead.empty:
                 self._key_seq(value)
+        if events and self.queue is not None and self.on_change is not None:
+            try:
+                self.on_change()  # the queued rows and the input row show the change at once
+            except Exception:  # noqa: BLE001 - a redraw must never stop the watcher
+                pass
 
     def _text(self, text: str, pasted: bool = False, *, keys: bool = True) -> None:
         """Typed text: a playback key (speechkeys.py) while nothing has been typed ahead, else type-ahead.
@@ -646,6 +652,9 @@ class EscWatcher:
                 continue
             if q is not None and ch == CLEAR_QUEUE:
                 q.clear()
+                continue
+            if q is not None and ch == KILL_LINE and self.typeahead.empty:
+                q.pop_last()
                 continue
             if keys and self.typeahead.empty and self._key_text(ch):
                 continue
@@ -717,8 +726,9 @@ def during_turn(state: Turn | None = None, status=None):
     try:
         if status is not None and hasattr(status, "set_segment"):
             status.set_segment("esc", w.hint)
-            if w.queue is not None:  # first: segments that do not fit are dropped from the end
-                status.set_segment("queue", w.queue_segment, first=True)
+            if w.queue is not None and hasattr(status, "footer"):  # the queue and the input row, under the line
+                status.footer = w.live_lines
+                w.on_change = getattr(status, "refresh", None)
         w.start()
         yield state
     finally:
@@ -732,7 +742,9 @@ def during_turn(state: Turn | None = None, status=None):
             state.fired = w.fired
             if status is not None and hasattr(status, "set_segment"):
                 status.set_segment("esc", None)
-                status.set_segment("queue", None)
+                if getattr(status, "footer", None) == w.live_lines:
+                    status.footer = None
+            w.on_change = None
 
 
 def make_watcher(stdin=None) -> EscWatcher | None:

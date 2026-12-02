@@ -32,11 +32,38 @@ FORMAT_REMINDER = (
 )
 
 
+# Every tool takes this optional argument: a few words from the model for the user on what the call is for or where
+# the work stands. It is taken out of the arguments as soon as a call is parsed (split_update), so validation, the
+# questions, the sandbox and the tool itself never see it; it is only shown, dim, above the call's line.
+UPDATE_PARAM = "update"
+UPDATE_MAX = 100  # characters of an update shown; it is model text, so it is cut and kept to one line
+UPDATE_DESCRIPTION = "optional: a few words for the user on what you're doing"
+
+
 @dataclass
 class ToolCall:
     name: str
     arguments: dict
     id: str = ""
+    update: str = ""  # the model's note for the user (UPDATE_PARAM), cleaned; never part of `arguments`
+
+
+def one_line(text: str, limit: int) -> str:
+    """Model text made safe to show on one line: escape sequences dropped, control, bidi and zero-width characters
+    turned into spaces, whitespace (newlines included) collapsed, cut to `limit` characters with "…"."""
+    from .safetools import clean_todo_text
+
+    return clean_todo_text(text, limit)
+
+
+def split_update(args):
+    """(`args` without UPDATE_PARAM, the update made safe to show or ""). Anything that is not a JSON object comes
+    back unchanged; an update that is not a string is dropped all the same."""
+    if not isinstance(args, dict) or UPDATE_PARAM not in args:
+        return args, ""
+    raw = args[UPDATE_PARAM]
+    rest = {k: v for k, v in args.items() if k != UPDATE_PARAM}
+    return rest, (one_line(raw, UPDATE_MAX) if isinstance(raw, str) else "")
 
 
 @dataclass
@@ -175,7 +202,8 @@ def _normalize(obj, known_tools: list[str] | None) -> tuple[ToolCall | None, str
         if name.lower() not in canon:
             return None, f"unknown tool {name!r}; available tools: {', '.join(known_tools)}"
         name = canon[name.lower()]
-    return ToolCall(name=name, arguments=args), ""
+    args, update = split_update(args)
+    return ToolCall(name=name, arguments=args, update=update), ""
 
 
 def load_json_lenient(text: str):

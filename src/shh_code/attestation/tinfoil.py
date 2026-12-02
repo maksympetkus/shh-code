@@ -11,7 +11,7 @@ The document (GET /.well-known/tinfoil-attestation?nonce=<64 hex>) carries:
                    carries an AMD CRL, but we fetch the CRL from AMD ourselves.
 
 Everything is checked here before the keys are used; any failed step raises AttestationFailed with
-the checks done so far. Network lookups (AMD KDS, Intel DCAP collateral via Phala, NVIDIA NRAS,
+the checks done so far. Network lookups (AMD KDS, Intel's DCAP collateral from Intel PCS, NVIDIA NRAS,
 GitHub releases, the Sigstore trust root) go through injectable callables so tests run offline.
 """
 from __future__ import annotations
@@ -34,6 +34,7 @@ from .. import jsondepth, neterr
 from ..backends.base import Check
 from . import (
     builtin_floors,
+    configlayout,
     configpolicy,
     dcap,
     ghcache,
@@ -59,6 +60,17 @@ CODE_COLLATERAL = "https://tinfoil.sh/collateral/sigstore-code/v1"
 PLATFORM_COLLATERAL = "https://tinfoil.sh/collateral/sigstore-platform/v1"
 VCEK_COLLATERAL = "https://tinfoil.sh/collateral/amd-vcek/v1"
 CRL_COLLATERAL = "https://tinfoil.sh/collateral/amd-crl/v1"
+# Tinfoil's config-registry layout (collateral_format attestation-collaterals/v3), rolled out host by host from
+# 2026-12-02 under the same v3 document format: no "code" collateral; a "runtime" (IGVM runtime, SLSA provenance
+# for tinfoilsh/cvmimage) and a "tinfoil-config" (config endorsement signed under Tinfoil's config registry root)
+# instead, plus freshness approvals and per-container provenance. Verified in full by configlayout.py; only an
+# unknown collateral_format is still skipped (see unsupported_layout()).
+RUNTIME_COLLATERAL = "https://tinfoil.sh/collateral/igvm-runtime/v1"
+CONFIG_ENDORSEMENT_COLLATERAL = "https://tinfoil.sh/collateral/config-endorsement/v2"
+NEW_LAYOUT_MARKERS = frozenset({("runtime", RUNTIME_COLLATERAL), ("tinfoil-config", CONFIG_ENDORSEMENT_COLLATERAL)})
+LAYOUT_SKIP_REASON = "new attestation layout, not supported yet"  # the short form in "skipped <host>: ..."
+# in every message about it; agent.py looks for this text to say it plainly instead of the generic advice
+LAYOUT_UNSUPPORTED = "an attestation layout this version of shh can't verify yet"
 CODE_PREDICATE = "https://tinfoil.sh/predicate/snp-tdx-multiplatform/v1"
 PLATFORM_PREDICATE = "https://tinfoil.sh/predicate/platform-endorsements/v1"
 # Who may sign the platform endorsements (reference MRTD/RTMR0 values, machine inventory, TCB policies).
@@ -99,6 +111,9 @@ SNP_TCB_FLOORS = {
 SNP_FIRMWARE_FLOORS = {"Genoa": ((1, 55), 21), "Turin": ((1, 58), 0)}  # (minimum API version, minimum build)
 TDX_TEE_TCB_SVN_FLOOR = bytes.fromhex("03010200000000000000000000000000")
 TDX_TCB_EVALUATION_FLOOR = 19
+# The lowest tcbEvaluationDataNumber accepted in the Intel collateral a TDX quote is checked against (dcap.py),
+# whatever the platform policy allows: what Intel's PCS served on 2026-12-01. Raise it, never lower it.
+TDX_COLLATERAL_EVALUATION_FLOOR = 20
 # A verified session is used for at most this long; the next request after that attests the host again.
 SESSION_TTL_SECONDS = 30 * 60
 # Which releases are accepted (user decision 2026-11-19, docs/PRIVACY-AUDIT.md): no time limit. An enclave's
@@ -120,13 +135,26 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class AttestationFailed(Exception):
-    def __init__(self, message: str, checks: list[Check], *, network: bool = False) -> None:
+    def __init__(self, message: str, checks: list[Check], *, network: bool = False,
+                 model_text: str | None = None) -> None:
         super().__init__(message)
         self.checks = checks
+        # the message without text taken from Intel's replies (dcap.DcapError.model_text), for the model. The
+        # checks quote enclave text only capped and ASCII-escaped; as a second line of defence, control and
+        # format characters (bidi overrides, zero-width marks) are escaped here before anything reaches the model
+        self.model_text = model_safe(message if model_text is None else model_text)
         # the failing check could not get an answer from a service it needs (a timeout or a broken connection
-        # to AMD, NVIDIA, Phala or GitHub), rather than finding something wrong. Still a failure: only the
+        # to AMD, Intel, NVIDIA or GitHub), rather than finding something wrong. Still a failure: only the
         # backend's search for a host on a newer release treats it as "this host could not be checked"
         self.network = network
+
+
+def model_safe(text: str, limit: int = 2000) -> str:
+    """`text` capped, with every control, format, separator (other than space) or unassigned character escaped."""
+    import unicodedata
+
+    text = text[:limit]
+    return "".join(ch if ch == " " or unicodedata.category(ch)[0] not in "CZ" else ascii(ch)[1:-1] for ch in text)
 
 
 class WithdrawnRefused(AttestationFailed):
@@ -154,6 +182,27 @@ class HostNotAccepted(AttestationFailed):
     def __init__(self, message: str, checks: list[Check], host: str, tag: str, reason: str) -> None:
         super().__init__(message, checks)
         self.host, self.tag, self.reason = host, tag, reason
+
+
+class UnsupportedLayout(AttestationFailed):
+    """The document is in a collateral layout this version of shh-code does not support (unsupported_layout):
+    found from its structure alone, right after the format and nonce check and before anything in it is relied
+    on. The host is never used and nothing is sent to it; the caller may try another host, which has to pass
+    every check in full."""
+
+    def __init__(self, message: str, checks: list[Check], host: str) -> None:
+        super().__init__(message, checks)
+        self.host, self.reason = host, LAYOUT_SKIP_REASON
+
+
+def unsupported_layout(doc: object) -> bool:
+    """Whether `doc` names a collateral_format this version does not know. None or v2 is the release ("code")
+    layout and v3 the config-registry layout (configlayout.py), both verified in full; any other value is a layout
+    still to come, and such a host is skipped (UnsupportedLayout), never used."""
+    if not isinstance(doc, dict):
+        return False
+    fmt = doc.get("collateral_format")
+    return fmt not in configlayout.LEGACY_COLLATERALS and fmt != configlayout.V3_COLLATERALS
 
 
 class NewLineRefused(HostNotAccepted):
@@ -199,6 +248,11 @@ class ModelSpec:
         elif not isinstance(self.gpus, int) or isinstance(self.gpus, bool) or self.gpus < 1:
             raise ValueError(f"{self.model}: expected GPU count must be a whole number of at least 1")
 
+    @property
+    def config_identity(self) -> str:
+        """The config-registry identity this model's enclaves must be endorsed for (the config-registry layout)."""
+        return f"/{configlayout.CONFIG_ORG}/{self.model}"
+
 
 @dataclass
 class Verified:
@@ -233,6 +287,19 @@ class Verified:
     new_line: str = ""
     # (repo, tag) pairs that raise the release floors once this host is the one used (see record_floors())
     floor_records: tuple[tuple[str, str], ...] = ()
+    # the config-registry layout (configlayout.py) only; empty for the release layout. The config identity
+    # (/tinfoil-inference/glm-5-3) and revision are also in repo and tag
+    config_scope: str = ""
+    rekor: tuple[str, ...] = ()  # "config #227757825", one per Rekor entry checked
+    runtime: str = ""  # the cvmimage release, "tinfoilsh/cvmimage@v0.15.5+gpu"
+    containers: tuple[str, ...] = ()  # "tinfoilsh/inference@v0.1.9", one per container
+    freshness: tuple[str, ...] = ()  # "config approved 1.2 h ago", one per approval
+    # the one-line note for a config identity or revision new to this install, shown and audited once it is used
+    config_note: str = ""
+
+    @property
+    def layout(self) -> str:
+        return "config" if self.config_scope else "release"
 
     @property
     def freshness_via_proxy(self) -> bool:
@@ -320,6 +387,9 @@ class Services:
     http: httpx.Client
     now: Callable[[], float]
     dsse: provenance.Dsse = provenance.sigstore_verify_dsse
+    # Sigstore's trusted root (Rekor v2 logs and timestamp authorities) for the config-registry layout's
+    # key-signed bundles, verified offline
+    trusted_root: Callable[[], Any] = provenance.sigstore_trusted_root
     # GitHub's "latest" flag for a repo; for a plain-line model asked only when api.github.com cannot answer
     # plain_line_release, since Tinfoil's proxy serves this question and not a model's release list
     latest_release: Callable[[str, httpx.Client], provenance.Release] = provenance.latest_release
@@ -454,20 +524,22 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             msg = (str(e) if isinstance(e, known) and not isinstance(e, (KeyError, UnicodeError)) else
                    f"malformed attestation data ({type(e).__name__}: {str(e)[:120]})")
             checks.append(Check(name, False, msg))
-            raise AttestationFailed(f"attestation check '{name}' failed for {host}: {msg}", checks,
-                                    network=_network_failure(e)) from None
+            lead = f"attestation check '{name}' failed for {host}: "
+            raise AttestationFailed(lead + msg, checks, network=_network_failure(e),
+                                    model_text=lead + e.model_text if isinstance(e, dcap.DcapError) else None
+                                    ) from None
         checks.append(Check(name, True, detail, warn=len(grace) > before))
 
     def fmt() -> str:
         _dict(doc, "attestation document")
         if doc.get("format") != V3_FORMAT:
-            raise ValueError(f"Tinfoil changed its attestation format ({str(doc.get('format'))[:80]}); this version "
-                             f"of shh-code only understands {V3_FORMAT}. Update shh-code")
+            raise ValueError(f"Tinfoil changed its attestation format ({configlayout.shown(doc.get('format'))}); this "
+                             f"version of shh-code only understands {V3_FORMAT}. Update shh-code")
         ch = _dict(doc.get("challenge"), "challenge")
         if ch.get("nonce") != nonce.hex():
             raise ValueError("challenge nonce is not our fresh nonce")
         if ch.get("report_data_algorithm") != REPORT_DATA_ALG:
-            raise ValueError(f"unknown report_data algorithm {ch.get('report_data_algorithm')!r}")
+            raise ValueError(f"unknown report_data algorithm {configlayout.shown(ch.get('report_data_algorithm'))}")
         return "v3 document, challenge carries our fresh 32-byte nonce"
 
     def binding() -> str:
@@ -710,6 +782,11 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         now = _dt.datetime.fromtimestamp(svc.now(), _dt.UTC)
         res = sevsnp.verify_report(report, vcek, ask, ark, crl, state["rd"], now, pol["sev_snp"])
         state.update(platform_name="SEV-SNP", measurement=("snp", res.measurement), cpu_name=f"AMD {product}")
+        if "registry" in state:
+            # the config-registry layout: the hardware-signed HOST_DATA is the SHA-256 of the endorsed config
+            if report.host_data.hex() != state["registry"].digest:
+                raise sevsnp.SnpError("HOST_DATA is not the SHA-256 of the registry-endorsed config")
+            return f"{res.detail}, machine policy {machine}, HOST_DATA = SHA-256 of the endorsed config"
         return f"{res.detail}, machine policy {machine}"
 
     def _tdx(raw: bytes) -> str:
@@ -719,12 +796,19 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         if quote.report_data != state["rd"]:
             raise tdx.QuoteError("report_data does not match the value recomputed from our nonce")
         body = quote.raw[tdx.HEADER_LEN:tdx.HEADER_LEN + 584]
+        registry = state.get("registry")
         for name, (a, b) in TDX_ZERO_FIELDS.items():
+            if name == "MRCONFIGID" and registry is not None:
+                # the config-registry layout: MRCONFIGID is the SHA-256 of the endorsed config, then 16 zero bytes
+                if body[a:b] != bytes.fromhex(registry.digest) + bytes(16):
+                    raise tdx.QuoteError("MRCONFIGID is not the SHA-256 of the registry-endorsed config")
+                continue
             if body[a:b] != bytes(b - a):
                 raise tdx.QuoteError(f"{name} is not zero")
         res = svc.dcap_verify(quote.raw, svc.http, svc.now())
-        state.update(platform_name="TDX", measurement=("tdx", quote), cpu_name="Intel TDX")
-        return f"Intel TDX, {res.method}: {res.detail}, debug off"
+        state.update(platform_name="TDX", measurement=("tdx", quote), cpu_name="Intel TDX", dcap=res)
+        bound = ", MRCONFIGID = SHA-256 of the endorsed config" if registry is not None else ""
+        return f"Intel TDX, {res.method}: {res.detail}, debug off{bound}"
 
     def measurement() -> str:
         code_p, plat = state["code"], state["platform"]
@@ -754,7 +838,8 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             t = pol.get("tdx") if isinstance(pol, dict) and pol.get("platform") == "tdx" else None
             if not isinstance(t, dict) or not set(names) & set(t.get("platform_measurements") or []):
                 continue
-            why = _tdx_floor_problem(t) or _tdx_policy_problem(quote.raw[12:28], body, t)
+            why = (_tdx_floor_problem(t) or _tdx_policy_problem(quote.raw[12:28], body, t)
+                   or _tdx_collateral_problem(state["dcap"], t))
             if why is None:
                 state["measurement_hex"] = f"rtmr1={quote.rtmrs[1].hex()},rtmr2={quote.rtmrs[2].hex()}"
                 return f"MRTD/RTMR0 endorsed ({names[0]}), RTMR1/2 equal the release, RTMR3 zero, policy {pname}"
@@ -772,7 +857,7 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         evs = []
         for it in items:
             if it.get("vendor") != "nvidia" or it.get("kind") != "gpu" or it.get("format") != GPU_FORMAT:
-                raise ValueError(f"unexpected device evidence item {it.get('id')!r}")
+                raise ValueError(f"unexpected device evidence item {configlayout.shown(it.get('id'))}")
             ev = _dict(it.get("evidence"), f"{it.get('id')} evidence")
             if ev.get("nonce") != nonce.hex():
                 raise nras.NrasError(f"{it.get('id')}: GPU evidence nonce is not our nonce")
@@ -783,13 +868,18 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         # GPU consistency, for every release line alike: the evidence, the signed vm_shape and the measured
         # config (its hash is on the signed, measured kernel command line) name one count. Compared after NRAS
         # below, so a host is only skipped for it when the GPUs themselves checked out
-        want = (state["code"].get("vm_shape") or {}).get("gpus")
-        try:
-            cfg_gpus = configpolicy.load_yaml(configpolicy.config_bytes(state["code"]).decode()).get("gpus")
-        except ValueError:
-            if not state.get("config_refused"):
-                raise
-            cfg_gpus = ...  # unreadable, and already refused by the config policy above
+        if "registry" in state:
+            # the config-registry layout has no vm_shape: the endorsed, hardware-bound config names the count
+            want = state["registry"].config.get("gpus")
+            cfg_gpus = want
+        else:
+            want = (state["code"].get("vm_shape") or {}).get("gpus")
+            try:
+                cfg_gpus = configpolicy.load_yaml(configpolicy.config_bytes(state["code"]).decode()).get("gpus")
+            except ValueError:
+                if not state.get("config_refused"):
+                    raise
+                cfg_gpus = ...  # unreadable, and already refused by the config policy above
         cfg = str(cfg_gpus).strip()[:20] if cfg_gpus is not None and cfg_gpus is not ... else None
         problem = None
         if not isinstance(want, int) or isinstance(want, bool) or want != len(evs):
@@ -834,21 +924,167 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         if items:
             raise ValueError(f"{len(items)} device evidence item(s) present, but {spec.model} is a CPU-only "
                              "enclave that must attest no GPU")
-        want = (state["code"].get("vm_shape") or {}).get("gpus")
+        if "registry" in state:
+            want = state["registry"].config.get("gpus", 0)
+        else:
+            want = (state["code"].get("vm_shape") or {}).get("gpus")
         if not isinstance(want, int) or isinstance(want, bool) or want != 0:
             raise ValueError(f"the signed release expects {want!r} GPUs, but {spec.model} must be CPU-only (0)")
         state["gpus"] = 0
         return "no GPU evidence and the signed release's vm_shape has gpus: 0 (CPU-only enclave); NRAS not used"
 
+    # --- the config-registry layout (configlayout.py) ---------------------------------------------------------------
+
+    def collateral_set() -> str:
+        state["col"] = configlayout.collateral_set(doc)
+        n = sum(1 for k in state["col"] if k.startswith("container:"))
+        return f"exactly the expected collateral ({len(state['col'])} entries, {n} container(s)), no unknown fields"
+
+    def registry_config() -> str:
+        root = svc.trusted_root()
+        state["root"] = root
+        cfg = configlayout.verify_config(state["col"]["tinfoil-config"], root, svc.now())
+        if cfg.identity != spec.config_identity:
+            raise ValueError(f"the enclave's config is endorsed for {cfg.identity}, not {spec.config_identity}")
+        state.update(registry=cfg, tag=cfg.revision)
+        key = config_floor_key(cfg.identity)
+        state["config_before"] = releasefloor.floor(key)
+        state.setdefault("rekor", []).append(f"config #{cfg.rekor_index}")
+        # a lower revision than one already used here is never used, and the floor never drops. As for an older
+        # release that is still listed (2026-11-20), only this host is refused: every remaining check still runs,
+        # and another host may serve if it passes all of them. With every host below it, nothing is used
+        try:
+            releasefloor.check(key, cfg.revision)
+        except releasefloor.BelowFloor as e:
+            raise SkippableRefusal(str(e), f"runs {cfg.identity} {cfg.revision}, older than {e.have}, which shh has "
+                                           "already seen in use here") from None
+        return (f"{cfg.identity} {cfg.revision}, scope public, signed by a registry certificate issued by Tinfoil's "
+                f"pinned root (SHA-256 {configlayout.REGISTRY_ROOT_SHA256[:16]}…), Rekor v2 #{cfg.rekor_index}, "
+                f"timestamped {cfg.signed_at:%Y-%m-%d %H:%M} UTC; config {cfg.digest[:16]}…")
+
+    def registry_policy() -> str:
+        cfg = state["registry"]
+        try:
+            detail = configpolicy.check_registry_config(cfg.config, identity=cfg.identity, revision=cfg.revision,
+                                                        profile=spec.config_profile)
+        except ValueError as e:
+            state["config_refused"] = True
+            raise SkippableRefusal(str(e), f"runs {cfg.identity} {cfg.revision}, whose configuration doesn't pass "
+                                           f"shh's config policy ({_policy_detail(str(e))})") from None
+        return f"config {cfg.digest[:16]}… (attested by the hardware itself): {detail}"
+
+    def runtime() -> str:
+        cfg = state["registry"]
+        rt = configlayout.verify_runtime(state["col"]["runtime"], tag=cfg.runtime_tag, digest=cfg.runtime_digest,
+                                         dsse=svc.dsse)
+        state["runtime"] = rt
+        idx = _bundle_index(state["col"]["runtime"].get("sigstore_bundle"))
+        if idx is not None:
+            state.setdefault("rekor", []).append(f"runtime #{idx}")
+        trigger = configlayout.BUILD_TRIGGERS[(configlayout.RUNTIME_REPO, configlayout.RUNTIME_WORKFLOW)]
+        return (f"{configlayout.RUNTIME_REPO}@{rt.tag} manifest {rt.digest[:16]}…, signed by GitHub Actions "
+                f"({configlayout.RUNTIME_WORKFLOW} at refs/tags/{configlayout.canonical_tag(rt.tag)}, github-hosted "
+                f"runner, triggered by {trigger}, "
+                f"repo ID {configlayout.CVMIMAGE_REPO_ID}, commit {rt.commit[:12]}), "
+                "Rekor-logged")
+
+    def containers() -> str:
+        entries = {k: v for k, v in state["col"].items() if k.startswith("container:")}
+        cs = configlayout.verify_containers(state["registry"].config, entries, dsse=svc.dsse)
+        state["containers"] = cs
+        for c in cs:
+            if c.rekor_index is not None:
+                state.setdefault("rekor", []).append(f"container {c.label} #{c.rekor_index}")
+        trig = configlayout.BUILD_TRIGGERS
+        return "; ".join(f"{c.label} ({c.workflow}, triggered by {trig[(c.repo, c.workflow)]}, "
+                         f"repo ID {c.repo_id}, commit {c.commit[:12]}) built "
+                         f"{c.image.rsplit('@', 1)[1][:23]}…" for c in cs)
+
+    def registry_platform() -> str:
+        pl = configlayout.verify_platform(state["col"]["platform"], dsse=svc.dsse)
+        if releasefloor.version(pl.tag) < releasefloor.version(PLATFORM_MIN_TAG):
+            raise ValueError(f"platform endorsements {pl.tag} are older than {PLATFORM_MIN_TAG}, the oldest this "
+                             "version of shh-code accepts")
+        _floors(PLATFORM_REPO, pl.tag)
+        state.update(platform=pl.predicate, platform_tag=pl.tag, platform_digest=pl.digest)
+        idx = _bundle_index(state["col"]["platform"].get("sigstore_bundle"))
+        if idx is not None:
+            state.setdefault("rekor", []).append(f"platform #{idx}")
+        return (f"{PLATFORM_REPO}@{pl.tag} (format v2) signed by GitHub Actions ({configlayout.PLATFORM_WORKFLOW}, "
+                f"github-hosted runner, started by hand (workflow_dispatch) at the tag, repo ID "
+                f"{configlayout.CVMIMAGE_REPO_ID}), Rekor-logged")
+
+    def freshness() -> str:
+        cfg, rt, now = state["registry"], state["runtime"], svc.now()
+        rf = configlayout.verify_freshness(state["col"]["runtime-freshness"], state["root"], now, kind="runtime",
+                                           tag=configlayout.canonical_tag(rt.tag),
+                                           name=f"tinfoil-inference-{rt.tag}-manifest.json", digest=rt.digest)
+        pf = configlayout.verify_freshness(state["col"]["platform-freshness"], state["root"], now, kind="platform",
+                                           tag=state["platform_tag"], name="platform-endorsements.json",
+                                           digest=state["platform_digest"])
+        state.setdefault("rekor", []).extend([f"runtime approval #{rf.rekor_index}",
+                                              f"platform approval #{pf.rekor_index}"])
+        ages = [("config", cfg.approved_at), ("runtime", rf.approved_at), ("platform", pf.approved_at)]
+        state["freshness"] = [f"{what} approved {configlayout.age_text(now - t.timestamp())} ago"
+                              for what, t in ages]
+        return ("registry approvals, each with a Sigstore RFC 3161 timestamp, all within 7 days: "
+                + ", ".join(state["freshness"]))
+
+    def registry_measurement() -> str:
+        rt: configlayout.Runtime = state["runtime"]
+        kind, value = state["measurement"]
+        if kind == "snp":
+            if value != rt.snp_measurement:
+                raise ValueError("SEV-SNP launch measurement differs from the signed runtime manifest")
+            state["measurement_hex"] = value
+            return f"launch measurement {value[:16]}… equals the signed runtime manifest's snp_launch"
+        quote: tdx.TdxQuote = value
+        if quote.mrtd.hex() != rt.mrtd:
+            raise ValueError("MRTD differs from the signed runtime manifest")
+        if tuple(r.hex() for r in quote.rtmrs) != rt.rtmrs:
+            raise ValueError("RTMR0-3 differ from the signed runtime manifest (all zero)")
+        ppid = dcap.pck_ppid(quote.raw)  # from the PCK certificate DCAP has just verified
+        plat = state["platform"]
+        machine = plat["machines"].get(ppid)
+        pol = plat["policies"].get(machine) if machine else None
+        t = pol.get("tdx") if isinstance(pol, dict) and pol.get("platform") == "tdx" else None
+        if not isinstance(t, dict):
+            raise ValueError("this TDX machine (its PPID) is not listed with a TDX policy in Tinfoil's platform "
+                             "endorsements")
+        body = quote.raw[48:48 + 584]
+        why = (_tdx_floor_problem(t) or _tdx_policy_problem(quote.raw[12:28], body, t)
+               or _tdx_collateral_problem(state["dcap"], t))
+        if why is not None:
+            raise ValueError(f"TDX platform policy {machine} does not accept this quote ({why})")
+        state["measurement_hex"] = f"mrtd={quote.mrtd.hex()}"
+        return f"MRTD equals the signed runtime manifest, RTMR0-3 zero, machine policy {machine}"
+
     step("document format and nonce", fmt)
+    registry_layout = doc.get("collateral_format") == configlayout.V3_COLLATERALS
+    if unsupported_layout(doc):
+        # nothing else in the document is looked at: the host is skipped, never used
+        detail = (f"collateral_format {configlayout.shown(doc.get('collateral_format'))}, {LAYOUT_UNSUPPORTED}")
+        checks.append(Check("collateral layout", False, detail))
+        raise UnsupportedLayout(f"{host} uses {LAYOUT_UNSUPPORTED} (an unknown collateral format)", checks, host)
     step("REPORT_DATA binding", binding)
     step("attested keys", keys)
-    step("code provenance (Sigstore)", code)
-    step("enclave config policy", config)
-    step("latest release", below_local_floor(spec.repo, latest))
-    step("platform endorsements (Sigstore)", below_local_floor(PLATFORM_REPO, platform))
-    step("CPU attestation", cpu)
-    step("measurements", measurement)
+    if registry_layout:
+        step("collateral set", collateral_set)
+        step("config endorsement (Tinfoil registry)", registry_config)
+        step("enclave config policy", registry_policy)
+        step("runtime provenance (Sigstore)", runtime)
+        step("container provenance (Sigstore)", containers)
+        step("platform endorsements (Sigstore)", registry_platform)
+        step("freshness approvals", freshness)
+        step("CPU attestation", cpu)
+        step("measurements", registry_measurement)
+    else:
+        step("code provenance (Sigstore)", code)
+        step("enclave config policy", config)
+        step("latest release", below_local_floor(spec.repo, latest))
+        step("platform endorsements (Sigstore)", below_local_floor(PLATFORM_REPO, platform))
+        step("CPU attestation", cpu)
+        step("measurements", measurement)
     if spec.cpu_only:
         step(NO_GPU_CHECK, no_gpus)
     else:
@@ -901,6 +1137,22 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
     # stay persisted when the attestation then fails on the platform's
     floor_records = tuple((repo, tag) for repo, tag in ((PLATFORM_REPO, state["platform_tag"]),
                                                        (spec.repo, state["tag"])) if repo not in on_answer)
+    extra: dict[str, Any] = {}
+    if registry_layout:
+        # the config identity's revision is a floor that only rises (accepted with no question: the registry key
+        # is trusted as Tinfoil's GitHub is); a revision new to this install is noted once, when the host is used
+        cfg = state["registry"]
+        key = config_floor_key(cfg.identity)
+        floor_records = ((PLATFORM_REPO, state["platform_tag"]), (key, cfg.revision))
+        before = state.get("config_before")
+        rk = f"Rekor #{cfg.rekor_index}"
+        note = ("" if before == cfg.revision else
+                f"{spec.model} config {cfg.identity} now at {cfg.revision} (was {before}); {rk}" if before else
+                f"{spec.model} config {cfg.identity} at {cfg.revision}, new to this install; {rk}")
+        extra = dict(config_scope=cfg.scope, rekor=tuple(state.get("rekor", ())),
+                     runtime=f"{configlayout.RUNTIME_REPO}@{state['runtime'].tag}",
+                     containers=tuple(c.label for c in state["containers"]),
+                     freshness=tuple(state.get("freshness", ())), config_note=note)
     if svc.record_floors:
         try:
             _record(floor_records)
@@ -909,12 +1161,29 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             raise AttestationFailed(f"attestation of {host} could not record the release floor: {e}",
                                     checks) from None
     cpu_detail = next(c.detail for c in checks if c.name == "CPU attestation")
-    return Verified(host, spec.repo, state["tag"], state["platform_name"], cpu_detail, state["gpus"],
+    return Verified(host, state["registry"].identity if registry_layout else spec.repo, state["tag"],
+                    state["platform_name"], cpu_detail, state["gpus"],
                     state["tls"], state["hpke"], checks, tuple(grace), tuple(state.get("sources", ())),
                     measurement=state.get("measurement_hex", ""), cpu=state.get("cpu_name", ""),
                     gpu_model=state.get("gpu_model", ""), gpu_mode=state.get("gpu_mode", ""),
                     withdrawn=tuple(accepted), older=tuple(older),
-                    platform_tag=state["platform_tag"], new_line=accepted_line, floor_records=floor_records)
+                    platform_tag=state["platform_tag"], new_line=accepted_line, floor_records=floor_records,
+                    **extra)
+
+
+CONFIG_FLOOR_PREFIX = "tinfoil-config:"  # release_floors.json key of a config identity's revision floor
+
+
+def config_floor_key(identity: str) -> str:
+    return CONFIG_FLOOR_PREFIX + identity
+
+
+def _bundle_index(bundle: object) -> int | None:
+    """The Rekor log index of a Sigstore bundle's (single) entry, for the record; None when unreadable."""
+    try:
+        return int(bundle["verificationMaterial"]["tlogEntries"][0]["logIndex"])  # type: ignore[index]
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
 
 
 def _record(pairs: tuple[tuple[str, str], ...]) -> None:
@@ -1096,6 +1365,19 @@ def _tdx_floor_problem(t: dict) -> str | None:
     ev = t.get("minimum_tcb_evaluation_data_number", 0)
     if not isinstance(ev, int) or isinstance(ev, bool) or ev < TDX_TCB_EVALUATION_FLOOR:
         return f"policy lowers the TCB evaluation data number below {TDX_TCB_EVALUATION_FLOOR}"
+    return None
+
+
+def _tdx_collateral_problem(res: dcap.DcapResult, t: dict) -> str | None:
+    """Why the Intel collateral the quote was checked against is older than this policy (or shh-code's own
+    floor) accepts, or None. Superseded collateral can still be inside its validity window; its
+    tcbEvaluationDataNumber is what tells it apart."""
+    policy = t.get("minimum_tcb_evaluation_data_number")
+    want = max(TDX_COLLATERAL_EVALUATION_FLOOR,
+               policy if isinstance(policy, int) and not isinstance(policy, bool) else 0)
+    got = res.tcb_evaluation_data_number
+    if not isinstance(got, int) or isinstance(got, bool) or got < want:
+        return f"Intel's collateral has TCB evaluation data number {got}, below the minimum {want}"
     return None
 
 

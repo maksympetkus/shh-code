@@ -22,7 +22,7 @@ def test_live_tinfoil_attest_and_chat(api_key):
     backend = TinfoilBackend(api_key)
     try:
         report = backend.attest("glm-5-3")
-        assert report.ok and len(report.checks) == 11
+        assert report.ok and len(report.checks) in (11, 14)  # release layout, config-registry layout
         for c in report.checks:
             print(f"  [{'ok' if c.ok else 'FAIL'}] {c.name}: {c.detail}")
         for line in report.summary:

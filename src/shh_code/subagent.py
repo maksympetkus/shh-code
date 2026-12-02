@@ -66,6 +66,7 @@ from .backends.base import (
     BackendError,
     ProviderRefusal,
     VerificationError,
+    model_text,
 )
 from .backends.sampling import EFFORT_NOTES, check_sampling, reasoning_params
 from .banner import check_tone
@@ -87,7 +88,7 @@ from .tools import (
     plain_text,
     redact,
 )
-from .ui import UI
+from .ui import UI, UPDATE_MARK, UPDATE_MARK_ASCII
 from .usage import context_window
 
 EXPLORE_TOOLS = ("Read", "Glob", "Grep", "Calc", "DateTime", "LS", "FileInfo", "Diff", "Data", "Encode",
@@ -98,6 +99,7 @@ MAX_PARALLEL = MAX_CONNECTIONS
 # running are not stopped)
 RATE_LIMITED_PARALLEL = 2
 POLL = 0.1
+UPDATE_ROW_MAX = 40  # characters of a sub-agent's update shown on its status row
 PARTIAL_TEXT_CHARS = 2_000  # of a failed sub-agent's last text in its result (partial_work)
 PARTIAL_FILES = 30  # files read (and files changed) named in it
 SUB_CHANGED_HEAD = "[shh-code: files this sub-agent changed: "  # compaction.py reads it back
@@ -230,10 +232,14 @@ class StatusBoard:
         self.rows: dict[str, Row] = {}
         self.backends: dict[str, object] = {}  # label -> the backend that sub-agent's requests go through
         self.todos: dict[str, Callable[[], str | None]] = {}  # label -> its agent's in-progress todo
+        # label -> (its agent's latest update on a tool call, the todo in progress when it came): the row's activity
+        # until the todo in progress moves on
+        self.updates: dict[str, tuple[str, str]] = {}
         self._snapshot: tuple[Row, ...] = ()
         self._shown = ""
         self._closed = False  # after the batch: a straggler cancelled by Ctrl-C must not redraw the line
         self.status = getattr(ui, "status", None)
+        self.utf8 = getattr(ui, "utf8", False) is True
         self._clock = getattr(self.status, "_clock", time.monotonic)
         if self.status is not None and hasattr(self.status, "rows"):
             self.status.rows = self.snapshot
@@ -248,6 +254,9 @@ class StatusBoard:
                 return
             old = self.rows[label]
             todo = short_todo(self.todos[label](), 30) if label in self.todos else ""
+            said, at = self.updates.get(label, ("", ""))
+            if said and at == todo:  # the latest update, while the step it came in is still the one in hand
+                todo = said
             # a reply's phases (sending … verifying) count on from its start, as on the main line
             same = old.phase == phase or (old.phase in MODEL_PHASES and phase in MODEL_PHASES)
             self.rows[label] = Row(label, phase, phrase(phase, detail) + (f" {todo}" if todo else ""), detail, count,
@@ -270,6 +279,19 @@ class StatusBoard:
                 self.rows[label] = replace(self.rows[label], backend=backend)
                 self._show()
 
+    def set_update(self, label: str, text: str) -> None:
+        """Sub-agent `label` gave an update on a tool call: its row shows it in place of its todo until the todo in
+        progress moves on or another update comes."""
+        with self.lock:
+            if label not in self.rows:
+                return
+            todo = short_todo(self.todos[label](), 30) if label in self.todos else ""
+            text = " ".join(text.split())
+            text = text if len(text) <= UPDATE_ROW_MAX else text[:UPDATE_ROW_MAX - 1] + "…"
+            self.updates[label] = (f"{UPDATE_MARK if self.utf8 else UPDATE_MARK_ASCII} {text}", todo)
+            row = self.rows[label]
+        self.update(label, row.phase, row.detail, row.count)  # shown now, not only from the next phase on
+
     def track_todos(self, label: str, current: Callable[[], str | None]) -> None:
         with self.lock:
             self.todos[label] = current
@@ -278,6 +300,7 @@ class StatusBoard:
         with self.lock:
             self.rows.pop(label, None)
             self.todos.pop(label, None)
+            self.updates.pop(label, None)
             self.backends.pop(label, None)
             self._show()
 
@@ -356,6 +379,12 @@ class SubUI:
 
     def tool(self, text: str) -> None:
         self.note(f"{call_marker(self.utf8) if self.box_prefix else '●'} {text}")
+
+    def model_update(self, text: str) -> None:
+        """The sub-agent's update on a tool call (toolcalls.UPDATE_PARAM, one clean line): the activity on its status
+        row (StatusBoard.set_update) and, with --verbose, a line of its own like its call lines."""
+        self.board.set_update(self.key, text)
+        self.note(f"  {UPDATE_MARK if self.utf8 else UPDATE_MARK_ASCII} {text}")
 
     def warn(self, text: str) -> None:
         if self.main.cancel.is_set():
@@ -773,6 +802,7 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
         jobs.append(job)
         if job.chosen:
             parent.usage.set_detail(job.label, job.chosen)
+        parent.show_update(call.update)  # the model's update on this Agent call, above its line
         parent.ui.tool(f"Agent [{job.display}] {desc}")
         if job.note:
             parent.ui.info(f"  [{job.label}] note: {job.note}")
@@ -979,7 +1009,7 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
                 backend = parent.sessions.backend_for(model, on_new=lambda r: _attested(parent, job, main, r),
                                                       on_status=ui.set_status, on_note=note)
             except BackendError as e:
-                job.status, job.text = "error", f"could not start a sub-agent on {model}: {e}"
+                job.status, job.text = "error", f"could not start a sub-agent on {model}: {model_text(e)}"
                 return
             batch.backends.append(backend)
             backend.bind_thread_status(ui.set_status)
@@ -999,7 +1029,7 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
     except VerificationError as e:
         failure = type(e).__name__
         cancel.set()  # SubAgent already did this before unwinding; the whole turn ends
-        job.status, job.text = "error", f"verification failed: {e}"
+        job.status, job.text = "error", f"verification failed: {model_text(e)}"
         if not batch.user_cancel.is_set():  # after Ctrl-C cut the connection, a broken reply is expected
             job.error = e
     except ProviderRefusal as e:
@@ -1013,7 +1043,7 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
             job.error = e
     except BackendError as e:  # a request of one of its tools failed: this sub-agent fails, the rest go on
         failure = type(e).__name__
-        job.status, job.text = "error", _failed(str(e), sub)
+        job.status, job.text = "error", _failed(model_text(e), sub)
     except Exception as e:  # noqa: BLE001 - a bug in one sub-agent should not take the others down
         failure = type(e).__name__
         job.status, job.text = "error", _failed(f"the sub-agent crashed ({type(e).__name__}: {e})", sub)
@@ -1051,6 +1081,12 @@ def _attested(parent: Agent, job: Job, main: MainThread, report, *, again: bool 
     bits += [f"{name} {facts[k]}" for k, name in (("release", "release"), ("enclave_host", "host")) if facts.get(k)]
     line = (f"✓ {'re-' if again else ''}attested {report.model}" + (f" ({', '.join(bits)})" if bits else "")
             + f" for {job.label}")
+    if again and report.checks:  # a renewal looks like one: what passed and how long it took, as for the main agent
+        line += f" · {sum(c.ok for c in report.checks)}/{len(report.checks)} checks"
+        if getattr(report, "seconds", None) is not None:
+            line += f" · {report.seconds:.1f}s"
+        if getattr(report, "reused", None):
+            line += f" · reused {', '.join(report.reused)}"
 
     if facts.get("withdrawn"):  # a withdrawn release the user chose to keep: yellow, with the detail
         line += f" · withdrawn release: {facts['withdrawn']}"

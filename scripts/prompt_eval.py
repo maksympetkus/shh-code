@@ -186,11 +186,15 @@ def eval_tools() -> dict:
     return {**PARENT_TOOLS, **WEB_TOOLS}
 
 
+# tools added after e45c85e, left out of the old arm so it stays that commit's tool list
+NEWER_TOOLS = ("AskUser",)
+
+
 def old_make_tools(real_make):
     """Agent._make_tools for the old arm: the agent's own tools (sub-agents, the session's Bash and the Agent
     tool's model list included) with the e45c85e descriptions put back."""
     def make_tools(self, tools):
-        return apply_old_descriptions(real_make(self, tools))
+        return apply_old_descriptions({n: t for n, t in real_make(self, tools).items() if n not in NEWER_TOOLS})
     return make_tools
 
 
@@ -202,7 +206,9 @@ def old_build_system_prompt(cwd=None, tools=None, *, native=False, main=True, us
 
 def arm_tools(arm: str, tools: dict | None = None) -> dict:
     tools = eval_tools() if tools is None else tools
-    return apply_old_descriptions(tools) if arm == "old" else tools
+    if arm != "old":
+        return tools
+    return apply_old_descriptions({n: t for n, t in tools.items() if n not in NEWER_TOOLS})
 
 
 def system_prompt(arm: str, cwd: str, *, native: bool, tools: dict | None = None) -> str:

@@ -14,11 +14,14 @@ from types import SimpleNamespace
 import pytest
 
 from shh_code import cli, escwatch, lineinput
+from shh_code.activity import cells
 from shh_code.agent import Agent, TurnResult
+from shh_code.backends.base import WAIT
 from shh_code.escwatch import EscWatcher
-from shh_code.msgqueue import SENT_HEAD, MessageQueue, delivery_text, looks_like_command
+from shh_code.msgqueue import SENT_HEAD, MessageQueue, delivery_text, live_lines, looks_like_command
 from shh_code.permissions import Permissions
 from shh_code.prompt import build_system_prompt
+from shh_code.status import StatusLine
 from shh_code.ui import UI
 from test_agent_loop import FakeBackend, call
 from test_agent_native import NativeBackend, tc
@@ -54,8 +57,7 @@ def test_queue_add_edit_remove_clear_and_split():
     assert q.pop_last() == "#remember this"
     assert q.take_messages() == ["first", "second\nline"]
     assert q.entries() == ["/usage", "! ls"]  # commands stay for after the turn
-    assert q.segment() == "queued · 2: ! ls"
-    assert q.clear() == 2 and len(q) == 0 and q.segment() == ""
+    assert q.clear() == 2 and len(q) == 0
     assert looks_like_command("/x") and not looks_like_command("/x\ny")
 
 
@@ -83,10 +85,10 @@ def test_enter_queues_up_edits_ctrl_u_removes_ctrl_x_clears(pipe):
         assert wait_for(lambda: q.entries() == ["fix the tests"])
         os.write(pipe[1], b"and docs\r")
         assert wait_for(lambda: len(q) == 2)
-        assert w.queue_segment() == [[("queued · 2: and docs", None)], [("queued · 2", None)]]
+        assert w.live_lines(80, color=False) == ["  queued › fix the tests", "  queued › and docs", "› "]
         os.write(pipe[1], b"\x1b[A")  # Up: the last entry back into the draft
-        assert wait_for(lambda: len(q) == 1 and w.typeahead.tail() == "and docs")
-        assert w.queue_segment()[0] == [("› and docs · queued · 1: fix the tests", None)]
+        assert wait_for(lambda: len(q) == 1 and w.typeahead.text() == "and docs")
+        assert w.live_lines(80, color=False) == ["  queued › fix the tests", "› and docs"]
         os.write(pipe[1], b"\x7f\x7f\x7f\x7fREADME\r")  # edited and queued again
         assert wait_for(lambda: q.entries() == ["fix the tests", "and README"])
         os.write(pipe[1], b"\x1b[A")
@@ -133,7 +135,9 @@ def test_queued_messages_go_between_tool_rounds_as_one_message_in_order(tmp_path
     assert second.index("[1] also check b.txt") < second.index("[2] and keep it short")
     assert "/usage" not in second and q.entries() == ["/usage"]  # commands wait for the turn's end
     assert "[Sent while" not in backend.requests[2][-1]["content"]  # delivered once
-    assert "also check b.txt" in out.getvalue()  # shown as the user's message
+    shown = out.getvalue()  # shown once as the user's message, the way it was typed
+    assert "› also check b.txt\n›\n› and keep it short\n" in shown
+    assert shown.count("also check b.txt") == 1 and "[Sent while" not in shown
 
 
 def test_native_delivery_is_a_user_message_after_the_tool_results(tmp_path):
@@ -185,7 +189,7 @@ class FakeWatcher:
     def hint(self):
         return ""
 
-    def queue_segment(self):
+    def live_lines(self, width, utf8=True, color=True):
         return []
 
 
@@ -233,7 +237,9 @@ def test_commands_and_bang_lines_run_after_the_turn_then_messages_go_as_the_next
     code, out, shell = run_repl(agent, q, monkeypatch, ["start"])
     assert code == 0 and shell == ["! ls"]
     assert agent.turns == ["start", delivery_text(["fix b", "and c"])]
-    assert out.index("TODO-REPORT") < out.index("[1] fix b")
+    # shown once, as typed, the way a message from the prompt is: no head, no numbers
+    assert out.index("TODO-REPORT") < out.index("› fix b\n›\n› and c\n")
+    assert out.count("fix b") == 1 and "[Sent while" not in out and "[1]" not in out
 
 
 def test_a_queued_exit_ends_after_the_turn_and_says_what_was_not_sent(monkeypatch):
@@ -317,7 +323,7 @@ def test_typed_ahead_y_or_enter_never_answers_any_question(pipe, monkeypatch, ki
             # what the watcher read before the question is ordinary typing (Enter queues it); what reached the
             # question too soon stays in the draft: either way it answered nothing
             assert all(e == early.strip().decode() for e in w.queue.entries())
-            assert set(w.typeahead.tail().replace(" ", "")) <= set(early.strip().decode())
+            assert set(w.typeahead.text().replace(" ", "")) <= set(early.strip().decode())
     finally:
         escwatch.install(None)
 
@@ -395,3 +401,141 @@ def test_a_stop_while_the_queue_runs_puts_the_rest_back_on_the_prompt(monkeypatc
         assert lineinput.take_prefill() == "then this"  # as typed, not yet marked as sent
     finally:
         lineinput.detach_external()
+
+
+# ------------------------------------------------------------------ the layout: queued rows above an input row
+
+def typed(pipe, *keys):
+    """Each of `keys` written on its own once the previous one was read, as a person types (several lines in one
+    read are a paste from a terminal without bracketed paste, which stays one entry)."""
+    for k in keys:
+        os.write(pipe[1], k)
+        assert wait_for(lambda: not select.select([pipe[0]], [], [], 0)[0])
+        time.sleep(0.03)
+
+
+class TTY(io.StringIO):
+    def isatty(self):
+        return True
+
+
+@pytest.fixture
+def screen(pipe, monkeypatch):
+    """A turn in progress: the watcher on `pipe`, a status line on a fake terminal showing a phase, and the
+    footer wired up by escwatch.during_turn. Yields (watcher, status, rows) where rows() is the frame on screen."""
+    monkeypatch.setenv("COLUMNS", "60")
+    monkeypatch.setenv("LINES", "24")
+    w = watcher(pipe)
+    status = StatusLine(TTY(), enabled=True, color=False, animate=False, utf8=True)
+    escwatch.install(w)
+    try:
+        with escwatch.during_turn(status=status):
+            status.set(WAIT)
+
+            def rows():
+                return status._last.split("\n") if status.visible else []
+
+            yield w, status, rows
+    finally:
+        escwatch.install(None)
+
+
+def test_busy_with_nothing_typed_the_bottom_row_is_an_empty_input_line(screen):
+    w, status, rows = screen
+    assert rows()[0].startswith(("⠋", "•")) and "Waiting for response" in rows()[0]
+    assert rows()[1:] == ["› "]
+    assert "queued" not in rows()[0]  # the status line no longer carries the queue
+
+
+def test_typing_shows_on_the_input_line_at_once(screen, pipe):
+    w, status, rows = screen
+    os.write(pipe[1], b"fix the")
+    assert wait_for(lambda: rows()[-1] == "› fix the")  # redrawn by the key (status.refresh), not a tick
+    os.write(pipe[1], b"\x7f\x7fhem")
+    assert wait_for(lambda: rows()[-1] == "› fix them")
+
+
+def test_two_queued_messages_are_two_rows_above_the_input_line_in_order(screen, pipe):
+    w, status, rows = screen
+    typed(pipe, b"first one\r", b"second one\r", b"partial")
+    assert wait_for(lambda: rows()[1:] == ["  queued › first one", "  queued › second one", "› partial"])
+
+
+def test_ctrl_u_up_and_ctrl_x_update_the_rows(screen, pipe):
+    w, status, rows = screen
+    typed(pipe, b"one\r", b"two\r", b"three\r")
+    assert wait_for(lambda: rows()[1:] == ["  queued › one", "  queued › two", "  queued › three", "› "])
+    os.write(pipe[1], b"\x15")  # Ctrl-U on an empty input line: the last queued row goes
+    assert wait_for(lambda: rows()[1:] == ["  queued › one", "  queued › two", "› "])
+    os.write(pipe[1], b"\x1b[A")  # Up: the last one comes back to edit
+    assert wait_for(lambda: rows()[1:] == ["  queued › one", "› two"])
+    os.write(pipe[1], b"\x15")  # Ctrl-U on a draft clears the draft only
+    assert wait_for(lambda: rows()[1:] == ["  queued › one", "› "])
+    typed(pipe, b"again\r", b"\x18")  # Ctrl-X: every queued row goes
+    assert wait_for(lambda: rows()[1:] == ["› "])
+
+
+def test_rows_are_cut_to_the_width_and_line_breaks_show_as_one_row():
+    rows = live_lines(["a long queued message that goes on and on", "two\nlines"], "and the draft typed so far",
+                      24, color=False)
+    assert rows == ["  queued › a long queue…", "  queued › two ⏎ lines", "› …he draft typed so far"]
+    assert all(len(r) <= 24 for r in rows)
+    assert live_lines([], "x" * 40, 10, color=False) == ["› …xxxxxxx"]  # the end of the draft: the typing
+    assert live_lines(["a\nb"], "c\td", 40, utf8=False, color=False) == ["  queued > a | b", "> c d"]
+    assert live_lines(["\x1b[31mred"], "", 40, color=False) == ["  queued › [31mred", "› "]  # no escapes
+
+
+def test_at_most_five_queue_rows_the_oldest_folded_into_a_count():
+    rows = live_lines([f"m{i}" for i in range(1, 8)], "", 40, color=False)
+    assert rows == ["  queued · +3 more", "  queued › m4", "  queued › m5", "  queued › m6", "  queued › m7", "› "]
+    assert live_lines([f"m{i}" for i in range(1, 6)], "", 40, color=False)[:5] == [
+        f"  queued › m{i}" for i in range(1, 6)]
+    coloured = live_lines(["q"], "d", 40)
+    assert coloured[0].startswith("\033[2m") and coloured[1] == "\033[1m›\033[0m d"  # dim rows, bold marker
+
+
+def test_delivery_clears_the_rows_and_echoes_the_message_once(screen, pipe, tmp_path):
+    w, status, rows = screen
+    typed(pipe, b"also check b.txt\r", b"and be brief\r")
+    assert wait_for(lambda: len(rows()) == 4)
+    out = io.StringIO()
+    ui = UI(out=out, err=status.stream, color=False, status=status)
+    agent = Agent(FakeBackend(["unused"]), Permissions(interactive=True), ui, cwd=tmp_path)
+    agent.queued = w.queue.take_messages
+    agent.history.append({"role": "user", "content": "go"})
+    assert agent.deliver_queued()
+    status.set(WAIT, "again")
+    assert rows()[1:] == ["› "]  # the queued rows are gone from the live area
+    assert out.getvalue() == "› also check b.txt\n›\n› and be brief\n\n"  # in the scrollback, once, as typed
+    assert agent.history[-1]["content"].endswith(delivery_text(["also check b.txt", "and be brief"]))
+
+
+def test_a_question_hides_the_input_line(screen, pipe):
+    w, status, rows = screen
+    typed(pipe, b"queued\r", b"draft")
+    assert wait_for(lambda: rows()[-1] == "› draft")
+    with w.paused():  # every question pauses the watcher (permissions.Permissions, lineinput)
+        assert w.live_lines(60) == []
+        status._draw()  # even a frame drawn now has no input row, so typing plainly goes to the question
+        assert all(not r.startswith(("›", "  queued")) for r in rows())
+        with status.paused():  # and the questions pause the status line too: nothing of it on screen
+            assert rows() == []
+    status.set(WAIT, "after")  # the next frame (a tick or a phase) has it again
+    assert rows()[-1] == "› draft"
+
+
+def test_narrow_and_short_terminals_never_wrap_or_overflow(screen, pipe, monkeypatch):
+    w, status, rows = screen
+    typed(pipe, b"a queued message wider than the screen\r", b"and a draft wider than the screen")
+    assert wait_for(lambda: rows()[-1].endswith("screen"))
+    for cols in (30, 12, 4):
+        monkeypatch.setenv("COLUMNS", str(cols))
+        status._draw()
+        assert all(cells(r) <= cols - 1 for r in rows()), (cols, rows())
+        assert rows()[-1].startswith("›")
+    monkeypatch.setenv("COLUMNS", "60")
+    typed(pipe, b"\r", *(b"m%d\r" % i for i in range(9)))
+    assert wait_for(lambda: len(w.queue) == 11)
+    monkeypatch.setenv("LINES", "6")  # three rows of footer at most: the newest queue rows and the input row
+    status._draw()
+    assert rows()[1:] == ["  queued › m7", "  queued › m8", "› "]

@@ -122,7 +122,7 @@ def test_parallel_sub_agent_rows_animate_and_leave_no_trace(tmp_path):
     try:
         pump(lambda d: any(r.startswith("› ") for r in d))
         p.send("go\r")
-        pump(lambda d: [r.rstrip() for r in d if r.strip()][-1] == "›" and any("ALL-DONE" in r for r in d))
+        pump(lambda d: "\n".join(r.rstrip() for r in d).rstrip().endswith("\n\n›") and any("ALL-DONE" in r for r in d))
         time.sleep(0.3)
         try:
             stream.feed(p.read_nonblocking(65536, timeout=0.2))
@@ -147,10 +147,12 @@ def test_parallel_sub_agent_rows_animate_and_leave_no_trace(tmp_path):
     # the rows animate: the block changed between snapshots while both were running
     blocks = {tuple(r for r in s if is_row(r)) for s in both}
     assert len(blocks) >= 3, "the sub-agent rows did not change between frames"
-    # no row ever wrapped onto a second line, and no row was ever drawn twice
+    # no row ever wrapped onto a second line, and no row was ever drawn twice; under the block only the input
+    # row the message queue draws while a turn runs (msgqueue.live_lines), empty as nothing was typed
     for s in both:
         rows = [i for i, r in enumerate(s) if is_row(r)]
-        assert rows[1] == rows[0] + 1 and all(r == "" for r in s[rows[1] + 1:]), s
+        rest = list(s[rows[1] + 1:])
+        assert rows[1] == rows[0] + 1 and rest[:1] in (["›"], [""]) and all(r == "" for r in rest[1:]), s
 
     # the end: the prompt is back and nothing of the status block is left on screen
     shown = [r for r in final if r]

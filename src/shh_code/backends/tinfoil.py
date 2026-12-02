@@ -56,6 +56,7 @@ from .base import (
     ConnectionDropped,
     ModelInfo,
     ProviderRefusal,
+    Renewal,
     ResponseVerification,
     StreamEvent,
     TransportError,
@@ -397,6 +398,25 @@ def unreachable_reason(e: BaseException) -> str:
     return neterr.reason(e)
 
 
+def layout_lines(new_layout: dict[str, str]) -> list[str]:
+    """The banner's lines about hosts skipped for an attestation layout this version can't verify: a count
+    ("skipped 2 hosts on a new attestation layout"), shown by default, and the hosts, with --verbose and /attest."""
+    if not new_layout:
+        return []
+    n = len(new_layout)
+    return [f"{SKIPPED_PREFIX}{n} host{'' if n == 1 else 's'} on an attestation layout not supported yet",
+            f"{SKIPPED_DETAIL_PREFIX}" + "; ".join(f"{h} ({why})" for h, why in new_layout.items())]
+
+
+def layout_failure(model: str, new_layout: dict[str, str]) -> str:
+    """Why `model` has no usable host when every host that answered is on the new layout: nothing was sent, the
+    user did nothing wrong, and support is planned but not released."""
+    n = len(new_layout)
+    return (f"every {model} enclave now uses {tfa.LAYOUT_UNSUPPORTED} ({n} skipped); nothing was sent. Tinfoil has "
+            "moved them to a collateral format this version of shh-code does not know, so there is nothing to fix on "
+            "your side but updating shh-code once a version that verifies it is out")
+
+
 def skipped_lines(unreachable: dict[str, str]) -> list[str]:
     """The banner's lines about skipped hosts: a count ("skipped 3 unreachable hosts"), shown by default, and
     the details, shown with --verbose and by /attest: "couldn't reach A, B: connection timed out; couldn't
@@ -434,6 +454,9 @@ class HostCooldown:
         self._lock = threading.Lock()
         self._hosts: dict[str, tuple[float, str]] = {}
         self._refused: dict[str, float] = {}
+        # hosts found on a collateral layout this version can't verify (tfa.UnsupportedLayout): not fetched
+        # again for the rest of the run, since a host does not move back to the old layout
+        self._layout: set[str] = set()
 
     def note(self, host: str, why: str) -> None:
         with self._lock:
@@ -464,6 +487,16 @@ class HostCooldown:
             now = self.clock()
             refused = {h for h, at in self._refused.items() if now - at < self.seconds}
         return [h for h in fresh if h not in refused] + [h for h in fresh if h in refused], cooling
+
+    def note_layout(self, host: str) -> None:
+        """`host` served an attestation in a layout this version can't verify: skipped, without fetching it
+        again, for the rest of the run (and by every clone)."""
+        with self._lock:
+            self._layout.add(host)
+
+    def layout(self, host: str) -> bool:
+        with self._lock:
+            return host in self._layout
 
     def note_refused(self, host: str) -> None:
         """`host` runs a release line (or GPU count) not pinned for its model: tried after the other answering
@@ -599,6 +632,9 @@ class TinfoilBackend(Backend):
         # hosts skipped in the last attest() because they run a release line (or a GPU count on it) that is
         # not pinned for the model: host -> reason. They passed every other check; the host chosen passes all
         self.refused_line: dict[str, str] = {}
+        # hosts skipped in the last attest() because their attestation is in a collateral layout this version
+        # can't verify (tfa.UnsupportedLayout): host -> reason. Never used; nothing was sent to them
+        self.new_layout: dict[str, str] = {}
         self.host_cooldown = host_cooldown or HostCooldown()  # shared with clones: see HostCooldown
         self.withdrawn = withdrawn or WithdrawnPolicy()  # shared with clones: one answer per release per run
         # when the first host to pass runs an older listed release, look for one on the latest (see
@@ -608,8 +644,10 @@ class TinfoilBackend(Backend):
     def _default_services(self, http: httpx.Client) -> tfa.Services:
         if not self.incognito:
             return tfa.Services(http=http, now=self._clock)
-        dsse = functools.partial(provenance.sigstore_verify_dsse, tuf_dir=provenance.ephemeral_trust_dir())
-        return tfa.Services(http=http, now=self._clock, dsse=dsse)
+        tuf_dir = provenance.ephemeral_trust_dir()
+        dsse = functools.partial(provenance.sigstore_verify_dsse, tuf_dir=tuf_dir)
+        root = functools.partial(provenance.sigstore_trusted_root, tuf_dir=tuf_dir)
+        return tfa.Services(http=http, now=self._clock, dsse=dsse, trusted_root=root)
 
     def clone(self) -> TinfoilBackend:
         twin = TinfoilBackend(self._key, reattest_every_request=self.reattest_every_request, http=self._http,
@@ -648,10 +686,37 @@ class TinfoilBackend(Backend):
     # --- attestation --------------------------------------------------------------------
 
     def attest(self, model: str, *, phase: str = ATTEST) -> AttestationReport:
+        started, hits = time.monotonic(), ghcache.hits()
         with self._session_lock:
             report = self._attest(model, phase)
+        report.seconds = time.monotonic() - started
+        # what came from a cache: only GitHub's release lists (ghcache, the input to the release checks, never a
+        # verdict). The evidence (fresh nonce), AMD's certificate chain and CRL, NRAS and the Sigstore bundles'
+        # verification are fetched and checked anew by every attestation
+        reused = ghcache.hits() - hits
+        if reused > 0:
+            report.reused = [f"{reused} GitHub release list{'' if reused == 1 else 's'} from the "
+                             f"{ghcache.TTL_SECONDS // 60}-minute cache"]
         self._notify_attested(report)
         return report
+
+    def _renew(self, model: str, reason: str) -> None:
+        """Attest `model` again, in full and with a fresh nonce, before the request that found its session
+        unusable is sent: the reason line first, then the outcome for on_renewed (Renewal). Called with
+        _session_lock held, so no request on this backend goes out until it has passed; a failure raises
+        VerificationError (marked `shown` when on_renewed showed it) and nothing is sent."""
+        self._note(f"re-attesting {model} {reason}")
+        started = time.monotonic()
+        try:
+            report = self.attest(model, phase=REATTEST)
+            if not report.ok:  # attest() raises on any failed check; this second look fails closed all the same
+                self.drop_session()
+                raise VerificationError(f"the new attestation of {model} did not pass every check")
+        except VerificationError as e:
+            e.shown = self._notify_renewed(Renewal(model, reason, time.monotonic() - started, error=str(e),
+                                                   checks=list(getattr(e, "checks", None) or [])))
+            raise
+        self._notify_renewed(Renewal(model, reason, report.seconds or time.monotonic() - started, report=report))
 
     def _attest(self, model: str, phase: str) -> AttestationReport:
         # the old session takes no new request from here on; replies still arriving on it run to their end
@@ -661,9 +726,17 @@ class TinfoilBackend(Backend):
         spec = MODELS[model]
         self.unreachable = {}
         self.refused_line = {}
+        self.new_layout = {}
         self._status(phase, "finding the enclave host")
+        # hosts found on a layout this version can't verify, earlier in this run, are not fetched again
+        hosts_known = []
+        for host in self.candidate_hosts(model):
+            if self.host_cooldown.layout(host):
+                self.new_layout[host] = f"{tfa.LAYOUT_SKIP_REASON}, earlier in this session"
+            else:
+                hosts_known.append(host)
         # hosts that timed out or were unreachable earlier in this run go last, in a second pass of their own
-        fresh, cooling = self.host_cooldown.split(self.candidate_hosts(model))
+        fresh, cooling = self.host_cooldown.split(hosts_known)
         for host in cooling:
             self.unreachable[host] = f"{self.host_cooldown.reason(host)}, earlier in this session"
         for group in (fresh, cooling):
@@ -674,14 +747,22 @@ class TinfoilBackend(Backend):
                     report = self._prefer_latest(model, spec, report, hosts[i + 1:], phase)
                     self._record_floors()
                     return report
-        if self.refused_line:
-            # every host that answered failed the config policy, GPU consistency or the new-line question: an
-            # attestation failure, with each host and its reason
+        if self.new_layout and not self.refused_line and not self.unreachable:
+            # every host is on a layout this version can't verify: fail closed, saying so plainly
+            raise VerificationError(layout_failure(model, self.new_layout))
+        if self.refused_line or self.new_layout:
+            # every host that answered failed the config policy, GPU consistency or the new-line question, or is
+            # on a layout this version can't verify: an attestation failure, with each host and its reason
             tried = "; ".join([f"{h}: {why}" for h, why in self.refused_line.items()]
+                              + [f"{h}: {why}" for h, why in self.new_layout.items()]
                               + [f"{h}: unreachable ({why})" for h, why in self.unreachable.items()])
             hint = (f" {tfa.NEW_LINE_NO_TERMINAL[:-1]}, and answer yes when it asks."
                     if any(tfa.NEW_LINE_UNACCEPTED in why for why in self.refused_line.values()) else "")
-            raise VerificationError(f"no enclave host for {model} passed attestation ({tried}).{hint}")
+            if self.new_layout:
+                hint += (f" {len(self.new_layout)} of them use{'s' if len(self.new_layout) == 1 else ''} "
+                         f"{tfa.LAYOUT_UNSUPPORTED}; a newer shh-code may verify it.")
+            sent = "; nothing was sent" if self.new_layout else ""
+            raise VerificationError(f"no enclave host for {model} passed attestation ({tried}){sent}.{hint}")
         tried = "; ".join(f"{h}: {why}" for h, why in self.unreachable.items()) or "no enclave hosts known"
         raise BackendError(f"no enclave for {model} could be reached ({tried}). {NETWORK_HINT}")
 
@@ -695,7 +776,12 @@ class TinfoilBackend(Backend):
             tfa.record_floors(s.verified)
         except tfa.AttestationFailed as e:
             self.drop_session()
-            raise VerificationError(str(e)) from None
+            err = VerificationError(str(e))
+            err.model_text = e.model_text
+            raise err from None
+        if s.verified.config_note:
+            # a config identity or revision new to this install: accepted (every check passed), said once
+            self._note(s.verified.config_note)
 
     def _unreachable(self, host: str, why: str) -> None:
         self.unreachable[host] = why
@@ -770,6 +856,15 @@ class TinfoilBackend(Backend):
                 svc.new_line = self.withdrawn.decide_line
         try:
             verified = tfa.verify_document(doc, nonce, host, spec, svc)
+        except tfa.UnsupportedLayout as e:
+            # found from the document's structure alone, before anything in it was relied on: the host is never
+            # used and nothing is sent to it. Remembered for the run, so it is not fetched again
+            self.host_cooldown.note_layout(host)
+            if not candidate:
+                self.new_layout[host] = e.reason
+            if not (candidate and self.withdrawn.is_silent):
+                self._note(f"skipped {host}: {e.reason}")
+            return None
         except tfa.HostNotAccepted as e:
             # it failed only the config policy, GPU consistency or the new-line question: skipping it weakens
             # nothing, since the next host has to pass every check in full. The outbound scrub's silent attempt
@@ -786,12 +881,18 @@ class TinfoilBackend(Backend):
         except tfa.WithdrawnRefused as e:
             if candidate:  # answered no without asking: not a failed check, just not a host to switch to
                 return None
-            raise VerificationError(str(e)) from None
+            err = VerificationError(str(e))
+            err.model_text = e.model_text
+            raise err from None
         except tfa.AttestationFailed as e:
             if candidate and e.network:
                 raise _CandidateUnchecked("a service its checks need did not answer") from None
-            # any other failure of a reachable enclave is a hard stop, never a reason to try another
-            raise VerificationError(str(e)) from None
+            # any other failure of a reachable enclave is a hard stop, never a reason to try another; the checks
+            # go with it, so a failed re-attestation can list them as the startup does
+            err = VerificationError(str(e))
+            err.checks = list(e.checks)
+            err.model_text = e.model_text
+            raise err from None
         self._status(phase, "pinning TLS to the attested key")
         client, pin = self._client_factory(host, verified.tls_fingerprint)
         self.host_cooldown.clear(host)
@@ -875,15 +976,21 @@ class TinfoilBackend(Backend):
         return [h for h, why in zip(hosts, verdicts, strict=True) if why is None]
 
     def _report(self, model: str, v: tfa.Verified) -> AttestationReport:
+        if v.layout == "config":
+            code = [f"config: {v.repo} {v.tag} (Tinfoil registry, public scope, Rekor-logged; "
+                    f"{', '.join(v.freshness)})",
+                    f"runtime: {v.runtime}; containers: {', '.join(v.containers)} (Sigstore-verified)"]
+        else:
+            code = [f"code: {v.repo}@{v.tag} ({'not the newest listed release' if v.grace else 'latest release'}"
+                    f" per {' and '.join(dict.fromkeys(v.release_sources))}, Sigstore-verified)"]
         summary = [
             f"enclave: {v.host} (direct; the Tinfoil router is not used for inference)",
-            f"code: {v.repo}@{v.tag} ({'not the newest listed release' if v.grace else 'latest release'}"
-            f" per {' and '.join(dict.fromkeys(v.release_sources))}, Sigstore-verified)",
+            *code,
             f"platform: {v.platform}, {v.gpus} NVIDIA GPU(s) attested via NRAS",
             f"keys: TLS SPKI {v.tls_fingerprint[:16]}…, HPKE {v.hpke_key[:16]}…",
             STRICT_TEXT,
         ]
-        summary[1:1] = skipped_lines(self.unreachable) + [
+        summary[1:1] = skipped_lines(self.unreachable) + layout_lines(self.new_layout) + [
             f"{SKIPPED_DETAIL_PREFIX}{h} ({why})" for h, why in self.refused_line.items()]
         return AttestationReport(backend=self.name, model=model, provider="Tinfoil", signing_address="",
                                  checks=list(v.checks), limits_line=LIMITS_LINE,
@@ -891,6 +998,12 @@ class TinfoilBackend(Backend):
                                  + ([GRACE_LIMIT] if v.grace else [])
                                  + ([WITHDRAWN_LIMIT] if getattr(v, "withdrawn", ()) else []), summary=summary,
                                  audit={"enclave_host": v.host, "release": f"{v.repo}@{v.tag}",
+                                        **({"layout": "config-registry", "config_identity": v.repo,
+                                            "config_revision": v.tag, "config_scope": v.config_scope,
+                                            "rekor": list(v.rekor), "cvmimage": v.runtime,
+                                            "containers": list(v.containers), "freshness": list(v.freshness),
+                                            **({"config_note": v.config_note} if v.config_note else {})}
+                                           if v.layout == "config" else {}),
                                         "platform": v.platform, "gpus": v.gpus, "attested_at": self._clock(),
                                         **({"cpu": v.cpu} if getattr(v, "cpu", "") else {}),
                                         **({"gpu_model": v.gpu_model} if getattr(v, "gpu_model", "") else {}),
@@ -945,8 +1058,8 @@ class TinfoilBackend(Backend):
             s = self._session
         if s is None or s.model != model:
             return None
-        if s.context_length is None:
-            self._probe_models(s)
+        if s.context_length is None and self._clock() - s.attested_at < tfa.SESSION_TTL_SECONDS:
+            self._probe_models(s)  # never over a session whose time is up: the next request attests first
         return s.context_length
 
     def max_tokens_limit(self, model: str) -> int | None:
@@ -1089,15 +1202,14 @@ class TinfoilBackend(Backend):
                     raise VerificationError("attest() must succeed before chat_stream()")
                 # dropped after a failure, or retired after a dropped connection: fresh nonce first
                 reason, self._reattest_reason = self._reattest_reason or AFTER_FAILURE, None
-                self._note(f"re-attesting {self._model} {reason}")
-                self.attest(self._model, phase=REATTEST)
+                self._renew(self._model, reason)
             elif self.reattest_every_request:
                 self.attest(self._session.model)
             elif self._clock() - self._session.attested_at >= tfa.SESSION_TTL_SECONDS:
-                # the session is too old: a fresh nonce first. The old one is retired, not closed, so replies
-                # siblings still receive on it run to their end; nothing new is sent on it
-                self._note(f"re-attesting {self._session.model} {AFTER_TTL}")
-                self.attest(self._session.model, phase=REATTEST)
+                # the session is too old: a fresh nonce first, the whole chain, before this request goes out
+                # (the lock is held throughout, so a sibling's request waits too). The old session is retired,
+                # not closed, so replies siblings still receive on it run to their end; nothing new is sent on it
+                self._renew(self._session.model, AFTER_TTL)
             s = self._session
             if s is None:  # attest() sets it or raises; never seen, but never sent on either
                 raise BackendError("the attested session was dropped before this request could be sent")

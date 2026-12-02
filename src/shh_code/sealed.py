@@ -36,8 +36,9 @@ ALLOWED_HOSTS: dict[str, str] = {
     "github-proxy.tinfoil.sh": "the same release lookup, only when api.github.com is unreachable",
     "tuf-repo-cdn.sigstore.dev": "Sigstore's trust root (TUF), refreshed once per run",
     "kdsintf.amd.com": "AMD KDS: the VCEK certificate chain of an SEV-SNP enclave",
-    "cloud-api.phala.network": "Intel DCAP collateral (TCB info, QE identity, CRLs) for a TDX quote, which it "
-                               "is sent; the verdict is recomputed locally with dcap-qvl",
+    "api.trustedservices.intel.com": "Intel PCS: DCAP collateral (TCB info, QE identity, PCK CRL) for a TDX "
+                                     "quote; it is told the platform type (FMSPC), never sent the quote",
+    "certificates.trustedservices.intel.com": "Intel's SGX root CA CRL, for a TDX quote (carries nothing)",
     "nras.attestation.nvidia.com": "NVIDIA NRAS: the GPU evidence and its signing keys",
 }
 SKIPPED_HOSTS: dict[str, str] = {

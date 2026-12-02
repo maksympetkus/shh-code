@@ -58,6 +58,7 @@ from .agent import (
     OUTDATED_NEXT,
     PERMISSION_EXIT,
     VERIFICATION_NEXT,
+    layout_unsupported,
     policy_outdated,
 )
 from .backends.base import IDLE, MODELS, AttestationReport, Backend, BackendError, ProviderRefusal, VerificationError
@@ -1727,18 +1728,19 @@ def _queued_backlog(entries: list[str]) -> list[str]:
     return [e for e in entries if _is_command(e)] + [e for e in entries if not _is_command(e)]
 
 
-def _next_queued(backlog: collections.deque[str]) -> str:
-    """The next line from the backlog: a command, or all the queued messages as one (msgqueue.delivery_text).
-    The backlog keeps the entries as typed until then, so a stop before this puts them back unchanged."""
-    from .msgqueue import delivery_text
+def _next_queued(backlog: collections.deque[str]) -> tuple[str, str]:
+    """The next line from the backlog and how the screen shows it: a command as itself, or all the queued
+    messages as one (msgqueue.delivery_text), shown as typed (msgqueue.shown_text). The backlog keeps the
+    entries as typed until then, so a stop before this puts them back unchanged."""
+    from .msgqueue import delivery_text, shown_text
 
     first = backlog.popleft()
     if _is_command(first):
-        return first
+        return first, first
     messages = [first]
     while backlog and not _is_command(backlog[0]):
         messages.append(backlog.popleft())
-    return delivery_text(messages)
+    return delivery_text(messages), shown_text(messages)
 
 
 def _not_sent(ui: UI, backlog, queue) -> None:
@@ -1772,10 +1774,11 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
         if not backlog and queue is not None and len(queue):
             backlog.extend(_queued_backlog(queue.take_all()))
         from_queue = bool(backlog)
+        shown = ""
         saved_tty = _tty_state() if interactive and read_line is not None and not from_queue else None
         try:
             if from_queue:
-                line = _next_queued(backlog)
+                line, shown = _next_queued(backlog)
             elif interactive:
                 with ui.status.paused():  # nothing may draw over the prompt while it is being edited
                     if read_line is not None:
@@ -1817,11 +1820,11 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
             setup_readline(_readline_completer(_slash_commands(agent, sessions)))
             continue
         text = line.strip()
-        if from_queue:  # shown the way a message typed at the prompt is
+        if from_queue:  # shown once, the way a message typed at the prompt is
             if "\n" not in text and _is_command(text):
                 ui.echo(text)
             else:
-                ui.user_message(text)
+                ui.user_message(shown.strip())
         elif interactive and not erased:
             ui.typed()  # readline left the message on screen as typed
         if from_queue:
@@ -2243,7 +2246,7 @@ def _compact_command(rest: str, agent, ui: UI) -> None:
         ui.info(f"Compacted the conversation: {fmt(result.tokens_before)} → {fmt(result.tokens_after)} "
                 "tokens of context.")
     elif result.status == "verification_failed":  # compaction has already said what failed and that nothing changed
-        if policy_outdated(result.error or ""):
+        if policy_outdated(result.error or "") or layout_unsupported(result.error or ""):
             ui.warn(OUTDATED_NEXT)
         else:
             ui.warn(VERIFICATION_NEXT)  # a dropped connection is a backend error, never a verification failure
