@@ -345,8 +345,9 @@ def test_closing_the_session_under_a_siblings_reply_is_a_dropped_connection(monk
     monkeypatch.setattr(tfa, "verify_document", lambda doc, nonce, host, spec, svc: verified(server, fp))
 
     def attest_handler(request):
-        if request.url.path == "/.well-known/tinfoil-proxy":
-            return httpx.Response(404)
+        if request.url.path == "/.well-known/tinfoil-proxy":  # the router lists the host the certificate names
+            return httpx.Response(200, json={"models": {"glm-5-3": {"repo": tb.MODELS["glm-5-3"].repo,
+                                                                   "enclaves": {HOST: {}}}}})
         return httpx.Response(200, json={"format": "v3"})
 
     def factory(host, fingerprint):

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import time
 
+from .agent import UNREACHABLE_NEXT
 from .attestation.tinfoil import SESSION_TTL_SECONDS
-from .backends.base import IDLE, BackendError, VerificationError
+from .backends.base import IDLE, BackendError, EnclaveUnreachable, VerificationError
 from .ui import Bold, emph
 
 USAGE = "usage: /attest [status]"
@@ -59,6 +60,10 @@ def reattest(agent, ui, sessions) -> None:
     else:
         others = []
         backend.drop_session()
+    # from scratch also means every host: none is held back for having failed earlier in this run
+    start_over = getattr(backend, "start_over", None)
+    if start_over is not None:
+        start_over(model)
     ui.info(f"Verifying the {model} enclave again from scratch…")
     try:
         report = backend.attest(model)
@@ -68,6 +73,10 @@ def reattest(agent, ui, sessions) -> None:
         backend.drop_session()
         ui.error(f"ATTESTATION FAILED: {e}. Nothing more is sent to {model} until its enclave passes every "
                  "check; your next message tries again from scratch.", wrap=True)
+        return
+    except EnclaveUnreachable as e:
+        ui.error(f"error: could not reach {model}: {e}", wrap=True)
+        ui.warn(UNREACHABLE_NEXT)
         return
     except BackendError as e:
         ui.error(f"error: could not reach {model}: {e}. Your next message verifies the enclave first.", wrap=True)

@@ -29,7 +29,7 @@ import ssl
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait as wait_futures
 from dataclasses import dataclass
 
 import httpx
@@ -54,6 +54,7 @@ from .base import (
     BackendError,
     Check,
     ConnectionDropped,
+    EnclaveUnreachable,
     ModelInfo,
     ProviderRefusal,
     Renewal,
@@ -90,15 +91,21 @@ PLATFORM_HINTS = {
 # max_tokens until this run reads the real value; list_models() leaves context_length empty until then, so
 # the usage display marks its own table figure as assumed
 CONTEXT_HINTS = {"glm-5-3": 1_048_576, "deepseek-v4-1-flash": 1_048_576, "gemma4-31b": 262_144}
-# Enclave hosts seen serving these models (2026-10-06; glm-5-3 2026-10-13, now two 4-GPU enclaves per node named
-# -inf<node>-<0|1>); tried after the router's current list, which names the rest.
+# Enclave hosts listed by the router and answering /health on 2026-12-05. Used only when no router gives a list
+# and none was fetched earlier in this run (host_list): the router's list is the current one, and hosts retired
+# since would only add waits and fill the error with names that no longer exist.
 KNOWN_HOSTS = {
-    "glm-5-3": ["glm-5-3-inf17-1.tinfoil.containers.tinfoil.dev", "glm-5-3-inf20-0.tinfoil.containers.tinfoil.dev"],
-    "deepseek-v4-1-flash": ["deepseek-v4-1-flash-inf16.tinfoil.containers.tinfoil.dev"],
-    "gemma4-31b": [f"gemma4-31b-inf6-{i}.tinfoil.containers.tinfoil.dev" for i in range(3, 6)]
-    + [f"gemma4-31b-inf8-{i}.tinfoil.containers.tinfoil.dev" for i in range(8)],
+    "glm-5-3": ["glm-5-3-inf19-0.tinfoil.containers.tinfoil.dev", "glm-5-3-inf22-0.tinfoil.containers.tinfoil.dev"],
+    "deepseek-v4-1-flash": [f"deepseek-v4-1-flash-inf{n}.tinfoil.containers.tinfoil.dev"
+                            for n in ("16-0", "19-throughput-0", "22-0")],
+    "gemma4-31b": ["gemma4-31b-inf6-3.tinfoil.containers.tinfoil.dev"]
+    + [f"gemma4-31b-inf8-{i}.tinfoil.containers.tinfoil.dev" for i in range(4)],
 }
 ROUTERS = ["router-0.tinfoil.sh", "inference.tinfoil.sh"]  # read for the host list only, never for inference
+# The router answers in well under a second; a router that hangs should not hold up the hosts for long
+ROUTER_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
+# where a host list came from (host_list), for the message when no host on it can be reached
+FROM_ROUTER, FROM_EARLIER, FROM_BUILT_IN = "router", "earlier", "built-in"
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*"
                      r"\.tinfoil\.containers\.tinfoil\.dev$")
 CHAT_PATH = "/v1/chat/completions"
@@ -125,6 +132,7 @@ MODELS_PATH = "/v1/models"  # vLLM's model list, with max_model_len; read over t
 # (a ReadError or broken reply means the host answered and then broke off: that is final)
 UNREACHABLE_ERRORS = (httpx.ConnectError, httpx.TimeoutException, httpx.ProxyError)
 UNREACHABLE_STATUSES = {502, 503, 504}
+OUTAGE_HINT = "This may be a brief outage on Tinfoil's side or a problem with the network."
 NETWORK_HINT = ("Check the network connection; a proxy or firewall has to let *.tinfoil.containers.tinfoil.dev "
                 "through (docs/network.md lists every host shh-code talks to)")
 # Attestation fetch: a host that cannot be connected to in this time counts as unreachable; one that connected
@@ -153,7 +161,15 @@ COOLDOWN_SECONDS = 600.0
 PROBE_ABOVE = 3
 PROBE_PATH = "/health"
 PROBE_TIMEOUT = httpx.Timeout(6.0, connect=3.0)
-PROBE_WORKERS = 32
+# When no host answers the knock at all, every host is knocked on once more, with this longer wait, before the
+# attestation gives up: a brief outage or a slow network gets a second chance, and a host that accepted the
+# connection but was slow to answer /health is still found. One such round only, so it ends in bounded time.
+PATIENT_PROBE_TIMEOUT = httpx.Timeout(20.0, connect=10.0)
+PATIENT_NOTE = "no enclave answered quickly; trying again with a longer wait…"
+# Knocks run at once, as many in parallel as there are hosts up to PROBE_WORKERS. A round waits at most the
+# timeout's connect plus read seconds (knock_deadline): a host whose knock is still going then (a proxy can
+# spend a connect and a read timeout on the CONNECT before the knock's own) counts as no answer in time
+PROBE_WORKERS = 64
 SKIPPED_SHOWN = 3  # unreachable hosts named in the attestation details; the rest are counted
 STRICT_TEXT = "strict: response AEAD-bound to attested key ✓"
 
@@ -435,6 +451,39 @@ def skipped_lines(unreachable: dict[str, str]) -> list[str]:
     return [f"{SKIPPED_PREFIX}{n} unreachable host{'' if n == 1 else 's'}", f"{SKIPPED_DETAIL_PREFIX}{details}"]
 
 
+TIMEOUT_REASONS = ("connection timed out", "no answer in time")
+
+
+def unreachable_error(model: str, unreachable: dict[str, str], source: str | None, *,
+                      patient: bool = False) -> EnclaveUnreachable:
+    """The error when no enclave host for `model` could be reached: how many hosts were tried and where the
+    list came from, each host grouped under its reason, the outage hint when every host timed out, and where
+    to read about the network."""
+    n = len(unreachable)
+    hosts = f"{n} host{'' if n == 1 else 's'}"
+    if n == 0:
+        what = "no enclave hosts known"
+    elif source == FROM_ROUTER:
+        what = f"none of the {hosts} Tinfoil's router lists answered"
+    elif source == FROM_EARLIER:
+        what = f"Tinfoil's router did not answer, and none of the {hosts} it listed earlier in this session did"
+    elif source == FROM_BUILT_IN:
+        what = f"Tinfoil's router did not answer, and none of the {hosts} built into shh-code did"
+    else:
+        what = f"none of the {hosts} tried answered"
+    if n and patient:
+        what += ", even with a longer wait"
+    groups: dict[str, list[str]] = {}
+    for h, why in unreachable.items():
+        groups.setdefault(why, []).append(h)
+    detail = "; ".join(f"{', '.join(hs)}: {why}" for why, hs in groups.items())
+    timed_out = n > 0 and all(why.startswith(TIMEOUT_REASONS) for why in unreachable.values())
+    text = f"no enclave for {model} could be reached: {what}" + (f" ({detail})" if detail else "") + "."
+    if timed_out:
+        text += f" {OUTAGE_HINT}"
+    return EnclaveUnreachable(f"{text} {NETWORK_HINT}", timed_out=timed_out)
+
+
 SKIPPED_PREFIX = "skipped "  # the count line; cli.py shows it as a notice in the default banner
 SKIPPED_DETAIL_PREFIX = "skipped hosts: "  # the details line; --verbose and /attest only
 
@@ -457,6 +506,10 @@ class HostCooldown:
         # hosts found on a collateral layout this version can't verify (tfa.UnsupportedLayout): not fetched
         # again for the rest of the run, since a host does not move back to the old layout
         self._layout: set[str] = set()
+        # the last host list a router gave for each model in this run, used while no router answers
+        self._listed: dict[str, list[str]] = {}
+        # models whose next attestation forgets which of their hosts failed (start_over)
+        self._start_over: set[str] = set()
 
     def note(self, host: str, why: str) -> None:
         with self._lock:
@@ -488,6 +541,32 @@ class HostCooldown:
             refused = {h for h, at in self._refused.items() if now - at < self.seconds}
         return [h for h in fresh if h not in refused] + [h for h in fresh if h in refused], cooling
 
+    def note_listed(self, model: str, hosts: list[str]) -> None:
+        with self._lock:
+            self._listed[model] = list(hosts)
+
+    def listed(self, model: str) -> list[str]:
+        """The hosts a router listed for `model` earlier in this run, or [] if none did."""
+        with self._lock:
+            return list(self._listed.get(model, []))
+
+    def start_over(self, model: str) -> None:
+        """The next attestation of `model` tries every host as if none had failed (take_start_over)."""
+        with self._lock:
+            self._start_over.add(model)
+
+    def take_start_over(self, model: str, hosts: list[str]) -> bool:
+        """If start_over(model) was called, forget the failures and refusals of `hosts` and return True (once).
+        Hosts on a layout this version can't verify stay skipped: that is a fact about the host, not a timeout."""
+        with self._lock:
+            if model not in self._start_over:
+                return False
+            self._start_over.discard(model)
+            for h in hosts:
+                self._hosts.pop(h, None)
+                self._refused.pop(h, None)
+            return True
+
     def note_layout(self, host: str) -> None:
         """`host` served an attestation in a layout this version can't verify: skipped, without fetching it
         again, for the rest of the run (and by every clone)."""
@@ -505,17 +584,27 @@ class HostCooldown:
             self._refused[host] = self.clock()
 
 
-def candidate_hosts(http: httpx.Client, model: str) -> list[str]:
-    """The enclave hosts that may serve `model`: the router's current list first, then KNOWN_HOSTS. Only
-    *.tinfoil.containers.tinfoil.dev names are kept. A hint only: each host still has to pass attestation.
-    A router that cannot be reached or gives no usable list is passed over, but one whose TLS certificate does
-    not verify stops everything (VerificationError), as a certificate failure on any host does: something may
-    be intercepting the connection."""
+def _usable(hosts: list) -> list[str]:
+    """The *.tinfoil.containers.tinfoil.dev names in `hosts`, lower-cased, each once, in order."""
+    out: list[str] = []
+    for h in hosts:
+        if isinstance(h, str):
+            h = h.lower()
+            if HOST_RE.match(h) and h not in out:
+                out.append(h)
+    return out
+
+
+def router_hosts(http: httpx.Client, model: str) -> list[str] | None:
+    """The router's current list of enclave hosts for `model` (only *.tinfoil.containers.tinfoil.dev names), or
+    None when no router gives a usable one. A hint only: each host still has to pass attestation. A router that
+    cannot be reached or gives no usable list is passed over, but one whose TLS certificate does not verify stops
+    everything (VerificationError), as a certificate failure on any host does: something may be intercepting
+    the connection."""
     spec = MODELS[model]
-    hosts: list[str] = []
     for router in ROUTERS:
         try:
-            r = http.get(f"https://{router}/.well-known/tinfoil-proxy", timeout=20)
+            r = http.get(f"https://{router}/.well-known/tinfoil-proxy", timeout=ROUTER_TIMEOUT)
             entry = (jsondepth.loads(r.content).get("models") or {}).get(model) if r.status_code == 200 else None
         except httpx.HTTPError as e:
             if netretry.certificate_failure(e):
@@ -525,23 +614,41 @@ def candidate_hosts(http: httpx.Client, model: str) -> list[str]:
         except (ValueError, RecursionError, AttributeError):  # not JSON, nested too deeply, or not an object
             continue
         if isinstance(entry, dict) and entry.get("repo") == spec.repo and isinstance(entry.get("enclaves"), dict):
-            hosts += [h for h in entry["enclaves"] if isinstance(h, str)]
-            break
-    hosts += KNOWN_HOSTS.get(model, [])
-    out: list[str] = []
-    for h in hosts:
-        h = h.lower()
-        if HOST_RE.match(h) and h not in out:
-            out.append(h)
-    return out
+            hosts = _usable(list(entry["enclaves"]))
+            if hosts:
+                return hosts
+    return None
 
 
-def knock(http: httpx.Client, hosts: list[str]) -> list[str | None]:
+def host_list(http: httpx.Client, model: str, earlier: list[str] | None = None) -> tuple[list[str], str]:
+    """(the enclave hosts that may serve `model`, where the list came from): the router's current list; else
+    `earlier`, the list a router gave earlier in this run; else KNOWN_HOSTS. The built-in hosts are a last
+    resort only, never added to a list the router gave, since the router knows which hosts are current."""
+    hosts = router_hosts(http, model)
+    if hosts is not None:
+        return hosts, FROM_ROUTER
+    if earlier:
+        return _usable(earlier), FROM_EARLIER
+    return _usable(KNOWN_HOSTS.get(model, [])), FROM_BUILT_IN
+
+
+def candidate_hosts(http: httpx.Client, model: str) -> list[str]:
+    """The router's current list for `model`, or the built-in hosts when no router gives one (host_list)."""
+    return host_list(http, model)[0]
+
+
+def knock_deadline(timeout: httpx.Timeout) -> float:
+    """The longest a knock round with `timeout` waits for its answers: connect plus read seconds."""
+    return float(timeout.connect or 0.0) + float(timeout.read or 0.0)
+
+
+def knock(http: httpx.Client, hosts: list[str], timeout: httpx.Timeout = PROBE_TIMEOUT) -> list[str | None]:
     """Knock on every host at once (a plain GET of PROBE_PATH that carries nothing): for each, None if it
-    answered at all, else why it could not be reached."""
+    answered at all, else why it could not be reached. Waits at most knock_deadline(timeout); a knock still
+    going then counts as no answer in time (its thread ends on its own timeouts, and its answer is ignored)."""
     def one(host: str) -> str | None:
         try:
-            http.get(f"https://{host}{PROBE_PATH}", timeout=PROBE_TIMEOUT).close()
+            http.get(f"https://{host}{PROBE_PATH}", timeout=timeout).close()
         except UNREACHABLE_ERRORS as e:
             # a certificate that does not verify is kept in: the host was reached, and its attestation fetch
             # stops everything on it (_attest_host) rather than quietly moving on to another host
@@ -552,8 +659,13 @@ def knock(http: httpx.Client, hosts: list[str]) -> list[str | None]:
 
     if not hosts:
         return []
-    with ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(hosts))) as pool:
-        return list(pool.map(one, hosts))
+    pool = ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(hosts)))
+    try:
+        futures = [pool.submit(one, h) for h in hosts]
+        wait_futures(futures, timeout=knock_deadline(timeout))
+        return [f.result() if f.done() and not f.cancelled() else "no answer in time" for f in futures]
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 class TinfoilBackend(Backend):
@@ -636,6 +748,9 @@ class TinfoilBackend(Backend):
         # can't verify (tfa.UnsupportedLayout): host -> reason. Never used; nothing was sent to them
         self.new_layout: dict[str, str] = {}
         self.host_cooldown = host_cooldown or HostCooldown()  # shared with clones: see HostCooldown
+        # where the last attest()'s host list came from (FROM_ROUTER, FROM_EARLIER, FROM_BUILT_IN; host_list)
+        self.host_source: str | None = None
+        self._knocked = self._knock_answers = 0  # knocks sent and answered in the current attest()
         self.withdrawn = withdrawn or WithdrawnPolicy()  # shared with clones: one answer per release per run
         # when the first host to pass runs an older listed release, look for one on the latest (see
         # _prefer_latest); cli.py turns it off for -p
@@ -680,8 +795,15 @@ class TinfoilBackend(Backend):
         return out
 
     def candidate_hosts(self, model: str) -> list[str]:
-        """Router hint first, then the known hosts. Only *.tinfoil.containers.tinfoil.dev names are used."""
-        return candidate_hosts(self._http, model)
+        """The router's current list; while no router answers, the list one gave earlier in this run (shared
+        with clones); else the built-in hosts (host_list). Sets host_source to say which."""
+        hosts, self.host_source = host_list(self._http, model, self.host_cooldown.listed(model))
+        if self.host_source == FROM_ROUTER:
+            self.host_cooldown.note_listed(model, hosts)
+        return hosts
+
+    def start_over(self, model: str) -> None:
+        self.host_cooldown.start_over(model)
 
     # --- attestation --------------------------------------------------------------------
 
@@ -728,9 +850,13 @@ class TinfoilBackend(Backend):
         self.refused_line = {}
         self.new_layout = {}
         self._status(phase, "finding the enclave host")
+        self.host_source = None
+        candidates = self.candidate_hosts(model)
+        # /attest, or the attempt after one that reached no host: every host is tried as if none had failed
+        self.host_cooldown.take_start_over(model, candidates)
         # hosts found on a layout this version can't verify, earlier in this run, are not fetched again
         hosts_known = []
-        for host in self.candidate_hosts(model):
+        for host in candidates:
             if self.host_cooldown.layout(host):
                 self.new_layout[host] = f"{tfa.LAYOUT_SKIP_REASON}, earlier in this session"
             else:
@@ -739,14 +865,23 @@ class TinfoilBackend(Backend):
         fresh, cooling = self.host_cooldown.split(hosts_known)
         for host in cooling:
             self.unreachable[host] = f"{self.host_cooldown.reason(host)}, earlier in this session"
-        for group in (fresh, cooling):
-            hosts = self._reachable(group, phase)
+        groups: list[tuple[list[str], httpx.Timeout | None]] = [(fresh, None), (cooling, None)]
+        patient = False
+        self._knocked = self._knock_answers = 0
+        while groups:
+            group, timeout = groups.pop(0)
+            hosts = self._reachable(group, phase, timeout)
             for i, host in enumerate(hosts):
                 report = self._attest_host(model, spec, host, phase)
                 if report is not None:
                     report = self._prefer_latest(model, spec, report, hosts[i + 1:], phase)
                     self._record_floors()
                     return report
+            if not groups and not patient and self._knocked and not self._knock_answers:
+                # no host answered the knock at all: one more round, with a longer wait, before giving up
+                patient = True
+                self._note(PATIENT_NOTE)
+                groups.append((hosts_known, PATIENT_PROBE_TIMEOUT))
         if self.new_layout and not self.refused_line and not self.unreachable:
             # every host is on a layout this version can't verify: fail closed, saying so plainly
             raise VerificationError(layout_failure(model, self.new_layout))
@@ -763,8 +898,10 @@ class TinfoilBackend(Backend):
                          f"{tfa.LAYOUT_UNSUPPORTED}; a newer shh-code may verify it.")
             sent = "; nothing was sent" if self.new_layout else ""
             raise VerificationError(f"no enclave host for {model} passed attestation ({tried}){sent}.{hint}")
-        tried = "; ".join(f"{h}: {why}" for h, why in self.unreachable.items()) or "no enclave hosts known"
-        raise BackendError(f"no enclave for {model} could be reached ({tried}). {NETWORK_HINT}")
+        # every host was out of reach: say so, and start over next time, so that no host is held back as one
+        # that failed earlier in this run
+        self.host_cooldown.start_over(model)
+        raise unreachable_error(model, self.unreachable, self.host_source, patient=patient)
 
     def _record_floors(self) -> None:
         """Raise the release floors to the releases of the host now in use, and only that one: hosts that were
@@ -960,19 +1097,24 @@ class TinfoilBackend(Backend):
             self._note(f"kept {s.verified.host}; couldn't check {', '.join(unchecked)} for a newer release")
         return first
 
-    def _reachable(self, hosts: list[str], phase: str) -> list[str]:
+    def _reachable(self, hosts: list[str], phase: str, timeout: httpx.Timeout | None = None) -> list[str]:
         """The hosts worth attesting, in order. Few hosts are returned as they are (attest() walks them, giving
         up on a hung one after its first try); many are knocked on in parallel first (see PROBE_ABOVE), and the
         ones that cannot be connected to or do not answer in time are recorded as unreachable and left out. Any
-        answer, or a failure after the answer started, keeps a host in: the attestation fetch decides about it."""
-        if len(hosts) <= PROBE_ABOVE:
+        answer, or a failure after the answer started, keeps a host in: the attestation fetch decides about it.
+        `timeout` (the patient second round) knocks on them whatever their number, with that wait."""
+        if timeout is None and len(hosts) <= PROBE_ABOVE:
             return hosts
         self._status(phase, f"checking which of {len(hosts)} enclave hosts answer")
 
-        verdicts = knock(self._http, hosts)
+        verdicts = knock(self._http, hosts, timeout or PROBE_TIMEOUT)
+        self._knocked += len(hosts)
+        self._knock_answers += sum(why is None for why in verdicts)
         for host, why in zip(hosts, verdicts, strict=True):
             if why is not None:
                 self._unreachable(host, why)
+            else:
+                self.unreachable.pop(host, None)  # it answered this time: the attestation fetch decides
         return [h for h, why in zip(hosts, verdicts, strict=True) if why is None]
 
     def _report(self, model: str, v: tfa.Verified) -> AttestationReport:

@@ -81,6 +81,7 @@ from .backends.base import (
     Backend,
     BackendError,
     ConnectionDropped,
+    EnclaveUnreachable,
     ProviderRefusal,
     Renewal,
     ResponseVerification,
@@ -255,6 +256,9 @@ DISCARDED = "it was discarded and nothing it asked for was run"
 SUB_SUMMARY = "a sub-agent's conversation summary"  # what failed when a sub-agent's auto-compaction did
 # what the REPL adds instead of VERIFICATION_NEXT when the connection dropped (no doubt about the enclave)
 DROP_NEXT = "Nothing from it was used. Send your message again to retry; the enclave's attestation still holds."
+# what the REPL adds when no enclave host could be reached (backends.base.EnclaveUnreachable)
+UNREACHABLE_NEXT = ("Nothing was sent. Your next message tries every enclave host again, from scratch, "
+                    "before it goes out.")
 VERIFICATION_NEXT = ("Your next message will verify the enclave again from scratch before anything is sent. "
                      "If this keeps happening, stop and run /attest.")
 # what the REPL adds instead when the config policy met a setting it does not know (policy_outdated)
@@ -353,6 +357,7 @@ class TurnResult:
     reason: str = ""
     outdated: bool = False  # status "verification_failed": the config policy does not know a setting yet, or
     # every host is on an attestation layout this version can't verify yet
+    unreachable: bool = False  # status "backend_error": no enclave host could be reached (EnclaveUnreachable)
 
     @property
     def ok(self) -> bool:
@@ -2047,7 +2052,7 @@ class Agent:
             self.ui.flush_reply_plain()
             self.ui.ensure_newline()
             self.ui.error(f"Backend error: {e}")
-            return TurnResult("backend_error")
+            return TurnResult("backend_error", unreachable=isinstance(e, EnclaveUnreachable))
 
         self.ui.set_status(IDLE)
         self._clear_anchor()

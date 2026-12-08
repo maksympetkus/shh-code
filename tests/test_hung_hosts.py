@@ -21,15 +21,14 @@ from shh_code.backends.base import BackendError, VerificationError
 from shh_code.backends.pool import ModelSessions
 from test_tinfoil_backend import KEY, FakePin, verified
 
-# nine glm-5-3 hosts as the router listed them in Phase 30, the hung one (inf14-0) first; the router's list is
-# followed by the two built-in hosts, so the backend sees eleven and knocks on them first
-KNOWN = tb.KNOWN_HOSTS["glm-5-3"]
+# nine glm-5-3 hosts as the router listed them in Phase 30, the hung one (inf14-0) first; the backend knocks on
+# them first (the built-in hosts are used only when no router answers)
 GLM = [f"glm-5-3-inf{n}.tinfoil.containers.tinfoil.dev" for n in
        ("14-0", "18-0", "24-1", "25-0", "21-0", "21-1", "22-0", "22-1", "23-0")]
 HUNG, GOOD = GLM[0], GLM[1]
-# three hosts (one from the router, then the built-in two): few enough that there is no knock round
-FEW = ["glm-5-3-inf30-0.tinfoil.containers.tinfoil.dev", *KNOWN]
-assert len(FEW) == 3 <= tb.PROBE_ABOVE and not set(KNOWN) & set(GLM)
+# three hosts listed by the router: few enough that there is no knock round
+FEW = [f"glm-5-3-inf{n}-0.tinfoil.containers.tinfoil.dev" for n in (30, 31, 32)]
+assert len(FEW) == 3 <= tb.PROBE_ABOVE
 ATTEST = "/.well-known/tinfoil-attestation"
 
 
@@ -52,7 +51,7 @@ class Net:
     rest answer. Knocks run in parallel, so they cost the slowest knock, not the sum."""
 
     def __init__(self, clock, hosts, *, hung=(), down=(), proxy=False):
-        """`hosts` is the router's list (the built-in KNOWN follow it), or None for a router that is down."""
+        """`hosts` is the router's list, or None for a router that is down."""
         self.clock, self.hosts, self.hung, self.down, self.proxy = clock, hosts, set(hung), set(down), proxy
         self.log: list[tuple[str, str]] = []
         self.knock_wait = 0.0
@@ -86,7 +85,7 @@ class Net:
         return httpx.Response(200, json={"format": "v3"})
 
     def settle_knocks(self):
-        """Charge the parallel knock round to the clock (call after each attest)."""
+        """Charge the parallel knock round to the clock (backend() does it after each round)."""
         self.clock.advance(self.knock_wait)
         self.knock_wait = 0.0
 
@@ -112,6 +111,14 @@ def backend(net, clock, monkeypatch, verify=None):
         checked.append(host)  # the full chain runs here for whichever host attest() ends on
         return (verify or (lambda h: verified(ehbp.ServerForTests())))(host)
     monkeypatch.setattr(tfa, "verify_document", fake_verify)
+    real_knock = tb.knock
+
+    def knock(http, hosts, timeout=tb.PROBE_TIMEOUT):  # each round costs its slowest knock, then the next starts
+        try:
+            return real_knock(http, hosts, timeout)
+        finally:
+            net.settle_knocks()
+    monkeypatch.setattr(tb, "knock", knock)
     b = tb.TinfoilBackend(KEY, http=httpx.Client(transport=httpx.MockTransport(net.handler)), services=lambda h: None,
                           client_factory=lambda host, fp: (httpx.Client(), FakePin()),
                           host_cooldown=tb.HostCooldown(clock=clock))
@@ -130,7 +137,7 @@ def attest(b, net, clock, model="glm-5-3"):
 @pytest.mark.parametrize("proxy", [False, True])
 def test_few_hosts_hung_one_fails_over_after_one_timeout(clock, monkeypatch, proxy):
     # three hosts (no knock round): the hung one is fetched once, not three times, then the next is attested
-    net = Net(clock, FEW[:1], hung={FEW[0]}, proxy=proxy)
+    net = Net(clock, FEW, hung={FEW[0]}, proxy=proxy)
     b, checked = backend(net, clock, monkeypatch)
     attest(b, net, clock)
     assert net.attests() == FEW[:2] and checked == [FEW[1]]
@@ -152,7 +159,7 @@ def test_many_hosts_a_stalled_knock_drops_the_hung_host(clock, monkeypatch):
 
 
 def test_hung_host_is_skipped_on_reattest_within_the_cooldown(clock, monkeypatch):
-    net = Net(clock, FEW[:1], hung={FEW[0]})
+    net = Net(clock, FEW, hung={FEW[0]})
     b, _ = backend(net, clock, monkeypatch)
     attest(b, net, clock)
     net.log.clear()
@@ -189,7 +196,7 @@ def test_many_hosts_reattest_does_not_knock_on_the_hung_host_again(clock, monkey
 
 
 def test_a_host_skipped_earlier_is_still_attested_in_full(clock, monkeypatch):
-    net = Net(clock, FEW[:1], hung={FEW[0]})
+    net = Net(clock, FEW, hung={FEW[0]})
     b, checked = backend(net, clock, monkeypatch)
     attest(b, net, clock)
     # the hung host recovers while every other host goes down: it is tried last, and attested in full
@@ -216,30 +223,31 @@ def test_a_host_skipped_earlier_is_still_attested_in_full(clock, monkeypatch):
     b2.close()
 
 
-@pytest.mark.parametrize("router", [FEW[:1], GLM])
-def test_every_host_hangs_fails_closed_in_bounded_time(clock, monkeypatch, router):
-    hosts = router + KNOWN
+@pytest.mark.parametrize("hosts", [FEW, GLM])
+def test_every_host_hangs_fails_closed_in_bounded_time(clock, monkeypatch, hosts):
     many = len(hosts) > tb.PROBE_ABOVE
-    net = Net(clock, router, hung=set(hosts), proxy=True)
+    net = Net(clock, hosts, hung=set(hosts), proxy=True)
     b, checked = backend(net, clock, monkeypatch)
     with pytest.raises(BackendError, match="no enclave for glm-5-3 could be reached"):
         attest(b, net, clock)
     assert checked == [] and not b.session_active
-    # each host costs one timeout at most: a knock round for many hosts, one fetch each for few
-    assert attest.took <= (tb.PROBE_TIMEOUT.read if many else 30.0 * len(hosts))
-    assert all((net.attests() + net.knocks()).count(h) == 1 for h in hosts)
+    # each host costs one timeout at most: a quick and a patient knock round for many hosts, one fetch each
+    # for few
+    bound = tb.PROBE_TIMEOUT.read + tb.PATIENT_PROBE_TIMEOUT.read if many else 30.0 * len(hosts)
+    assert attest.took <= bound
+    assert all((net.attests() + net.knocks()).count(h) == (2 if many else 1) for h in hosts)
 
-    # within the cool-down they are all still tried (the network may be back), once each, and it fails closed
+    # within the cool-down they are all still tried (the network may be back), as often, and it fails closed
     net.log.clear()
     with pytest.raises(BackendError):
         attest(b, net, clock)
-    assert checked == [] and all((net.attests() + net.knocks()).count(h) == 1 for h in hosts)
-    assert attest.took <= (tb.PROBE_TIMEOUT.read if many else 30.0 * len(hosts))
+    assert checked == [] and all((net.attests() + net.knocks()).count(h) == (2 if many else 1) for h in hosts)
+    assert attest.took <= bound
     b.close()
 
 
 def test_model_sessions_share_the_cooldown(clock, monkeypatch):
-    net = Net(clock, FEW[:1], hung={FEW[0]})
+    net = Net(clock, FEW, hung={FEW[0]})
     b, _ = backend(net, clock, monkeypatch)
     attest(b, net, clock)
     sessions = ModelSessions(b, "glm-5-3", b.last_report)

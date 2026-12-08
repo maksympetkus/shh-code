@@ -10,7 +10,9 @@ FMSPC 90c06f000000 and for another TDX platform (50806f000000), the TDX QE ident
 CA CRL (IntelSGXRootCA.der) is Intel's, signed by the SGX root CA, valid 2026-02-26 to 2027-02-26; it was not
 fetched from certificates.trustedservices.intel.com because that host was not yet allowed in the sandbox.
 headers.json also holds the Content-Type each PCS answer came with (captured live on 2026-12-01; none came with a
-Content-Encoding), and IntelPCS serves them; the root CA CRL's is not known yet (see fixtures/intel_pcs/README.md)."""
+Content-Encoding), and IntelPCS serves them. The root CA CRL's Content-Type, binary/octet-stream, was not captured
+here (the sandbox firewall still answers 403 for that host): Intel's live answer was observed from a user's machine
+on 2026-12-08, in the error shh-code gave when it still refused that type (see fixtures/intel_pcs/README.md)."""
 from __future__ import annotations
 
 import base64
@@ -129,10 +131,6 @@ class IntelPCS:
         self.requests: list[httpx.Request] = []
         self.foreign: list[str] = []
 
-    # TODO: the root CA CRL host was blocked when the PCS answers were captured, so its Content-Type is a guess
-    # from the allowed set (dcap.CRL_TYPES); capture it into headers.json once the host is reachable
-    ROOT_CRL_TYPE = "application/pkix-crl"
-
     def _file(self, name: str, headers: str | None = None, ctype: str = "application/json") -> httpx.Response:
         """A fixture file with the headers Intel sent with it (headers.json: issuer chain and Content-Type)."""
         path = PCS_FIX / name
@@ -149,7 +147,7 @@ class IntelPCS:
         self.requests.append(request)
         path, q = url.path, url.params
         if url.host == "certificates.trustedservices.intel.com":
-            part, resp = "root", (self._file("IntelSGXRootCA.der", ctype=self.ROOT_CRL_TYPE)
+            part, resp = "root", (self._file("IntelSGXRootCA.der", "root")
                                   if path == "/IntelSGXRootCA.der" else self._file("missing"))
         elif path == "/tdx/certification/v4/tcb":
             fmspc = q.get("fmspc", "").lower()

@@ -188,7 +188,7 @@ def backend(monkeypatch, hosts, verify, permissions=None):
 
     monkeypatch.setattr(tfa, "verify_document", verify)
     monkeypatch.setattr(tb.TinfoilBackend, "candidate_hosts", lambda self, m: list(hosts))
-    monkeypatch.setattr(tb, "knock", lambda http, hs: [None] * len(hs))
+    monkeypatch.setattr(tb, "knock", lambda http, hs, timeout=tb.PROBE_TIMEOUT: [None] * len(hs))
     http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={"format": "v3"})))
     factory = lambda host, fp: (httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(500))),  # noqa: E731
                                 object())

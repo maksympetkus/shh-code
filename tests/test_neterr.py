@@ -56,7 +56,7 @@ def test_attestation_services_name_the_host_not_the_class(monkeypatch):
                             "sandbox, allow it on the host with `sbx policy allow network kdsintf.amd.com` "
                             "(docs/network.md lists every host shh-code needs)")
     with pytest.raises(dcap.DcapError) as e2:
-        dcap._get(dcap.ROOT_CA_CRL_URL, http, "root CA CRL", dcap.CRL_TYPES, dcap.MAX_CRL)
+        dcap._get(dcap.ROOT_CA_CRL_URL, http, "root CA CRL", dcap.ROOT_CRL_TYPES, dcap.MAX_CRL)
     assert str(e2.value) == ("couldn't reach Intel (certificates.trustedservices.intel.com): "
                              "blocked by the network or a proxy; in an sbx sandbox, allow it on the host with "
                              "`sbx policy allow network certificates.trustedservices.intel.com` (docs/network.md "

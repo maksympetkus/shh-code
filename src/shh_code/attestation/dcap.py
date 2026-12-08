@@ -83,6 +83,11 @@ HEADERS = {"User-Agent": "shh-code", "Accept-Encoding": "identity"}
 JSON_TYPES = frozenset({"application/json"})
 CRL_TYPES = frozenset({"application/pkix-crl", "application/x-pkcs7-crl", "application/x-x509-crl",
                        "application/octet-stream"})
+# Intel serves the root CA CRL as the non-standard 'binary/octet-stream' (seen from a user's Mac on 2026-12-08).
+# The content type is not a trust signal: the body is still DER-parsed, size-capped, issuer-pinned, checked
+# against the pinned Intel root's signature and window-checked. The check only keeps out pages that are plainly
+# something else, such as a captive portal's or a proxy's text/html.
+ROOT_CRL_TYPES = CRL_TYPES | {"binary/octet-stream"}
 # Size caps. Seen 2026-12-01: TCB info 5.7-8 KB, QE identity 0.6 KB, PCK CRLs 1-3.4 KB, root CA CRL 0.3 KB.
 MAX_JSON = 256 * 1024
 MAX_CRL = 1024 * 1024
@@ -485,7 +490,7 @@ def fetch_collateral(quote: bytes, http: httpx.Client, now: float) -> dict[str, 
     tcb_r = _get(TCB_URL.format(fmspc=fmspc), http, "TCB info", JSON_TYPES, MAX_JSON)
     qe_r = _get(QE_IDENTITY_URL, http, "QE identity", JSON_TYPES, MAX_JSON)
     crl_r = _get(PCK_CRL_URL.format(ca=ca), http, f"PCK CRL ({ca} CA)", CRL_TYPES, MAX_CRL)
-    root_r = _get(ROOT_CA_CRL_URL, http, "root CA CRL", CRL_TYPES, MAX_CRL)
+    root_r = _get(ROOT_CA_CRL_URL, http, "root CA CRL", ROOT_CRL_TYPES, MAX_CRL)
 
     tcb_raw, tcb_sig, tcb = _signed_json(tcb_r, "tcbInfo", "TCB info")
     tcb_chain = _chain(tcb_r, "TCB-Info-Issuer-Chain", "TCB info", now, TCB_SIGNER)

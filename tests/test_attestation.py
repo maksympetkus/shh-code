@@ -89,6 +89,29 @@ def test_dcap_accepts_real_quote_with_intel_collateral(quote, pcs):
     assert pcs.paths() == PCS_PATHS
 
 
+@pytest.mark.parametrize("ctype", ["binary/octet-stream", "Binary/Octet-Stream; charset=binary",
+                                   "application/pkix-crl"])
+def test_dcap_root_crl_accepted_as_intel_serves_it(quote, pcs, ctype):
+    # Intel's root CA CRL host answers binary/octet-stream (seen from a user's Mac, 2026-12-08); the mock serves
+    # that by default, and case and parameters make no difference
+    assert pcs.headers["root"]["Content-Type"] == "binary/octet-stream"
+    pcs.override["root"] = _pcs_file("IntelSGXRootCA.der", "root") if ctype == "binary/octet-stream" else \
+        httpx.Response(200, content=(PCS_FIX / "IntelSGXRootCA.der").read_bytes(), headers={"Content-Type": ctype})
+    assert _verify(quote.raw, pcs).status == "UpToDate"
+
+
+@pytest.mark.parametrize("part,ctype", [("root", "text/html"), ("root", "text/html; charset=utf-8"),
+                                        ("root", "text/plain"), ("pckcrl", "binary/octet-stream")])
+def test_dcap_crl_with_another_content_type_rejected(quote, pcs, part, ctype):
+    # a captive portal's or proxy's page is refused before its body is read; the PCS keeps its recorded types
+    file, h = ("IntelSGXRootCA.der", {}) if part == "root" else ("pckcrl_platform.der", pcs.headers["pckcrl_platform"])
+    pcs.override[part] = httpx.Response(200, content=(PCS_FIX / file).read_bytes(),
+                                        headers={**h, "Content-Type": ctype})
+    with pytest.raises(dcap.DcapError, match=" CRL.* as '" + ctype.split(";")[0] + "'$") as e:
+        _verify(quote.raw, pcs)
+    assert e.value.network is False and e.value.model_text.endswith(" with an unexpected content type")
+
+
 def test_dcap_sends_intel_only_the_platform_type_never_the_quote(quote, pcs):
     _verify(quote.raw, pcs)
     for r in pcs.requests:

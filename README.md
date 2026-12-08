@@ -98,7 +98,7 @@ shh-code talks to a short, fixed list of hosts. If you run it in a sandbox or be
 | purpose | hosts | needed | if blocked |
 |---|---|---|---|
 | inference | `*.tinfoil.containers.tinfoil.dev` (one set of hosts per model) | always | no enclave reachable: shh exits before sending anything |
-| list of a model's enclave hosts | `router-0.tinfoil.sh`, `inference.tinfoil.sh` | recommended | only the few hosts built into shh are tried |
+| list of a model's enclave hosts | `router-0.tinfoil.sh`, `inference.tinfoil.sh` | recommended | only the few hosts built into shh are tried, and they go stale |
 | attestation, CPU | `kdsintf.amd.com` (AMD SEV-SNP); `api.trustedservices.intel.com` and `certificates.trustedservices.intel.com` (Intel TDX collateral, straight from Intel) | for models on that platform | TDX models fail attestation and are refused; AMD models are unaffected (and the other way round for AMD's host) |
 | attestation, GPU | `nras.attestation.nvidia.com` | always | attestation fails |
 | code provenance | `api.github.com` (or Tinfoil's fallback `github-proxy.tinfoil.sh`), `tuf-repo-cdn.sigstore.dev` | always | attestation fails |

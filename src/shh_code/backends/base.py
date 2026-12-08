@@ -76,6 +76,17 @@ class BackendError(Exception):
     """Transport or API error that is not a verification failure (HTTP 4xx/5xx, timeouts)."""
 
 
+class EnclaveUnreachable(BackendError):
+    """No enclave host for the model could be reached at all (every one refused, timed out or was blocked);
+    nothing was sent. Not a verification failure: the next attestation tries every host again, from scratch.
+    `timed_out` is True when every host failed by timing out, which points at a passing outage or a slow
+    network rather than a firewall."""
+
+    def __init__(self, message: str, *, timed_out: bool = False) -> None:
+        super().__init__(message)
+        self.timed_out = timed_out
+
+
 class TransportError(BackendError):
     """The request did not get through, for reasons that say nothing about the enclave: the network broke, a
     timeout passed before the reply's headers came, or the provider's front end answered 502/503/504 without
@@ -542,6 +553,10 @@ class Backend(ABC):
 
     def drop_session(self) -> None:  # noqa: B027 - optional hook, a no-op unless overridden
         """Forget the current attestation so the next request re-attests first."""
+
+    def start_over(self, model: str) -> None:  # noqa: B027 - optional hook, a no-op unless overridden
+        """Make the next attestation of `model` try every host again, forgetting which ones failed earlier in
+        this run (/attest, and after no host could be reached). Never relaxes a check."""
 
     def session_age(self) -> float | None:
         """Seconds since the live session was attested, or None when there is none or this backend does not

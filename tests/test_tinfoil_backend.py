@@ -468,9 +468,12 @@ def test_router_hint_is_filtered():
         "deepseek-v4-1-flash": {"repo": "attacker/other", "enclaves": {"ds-x.tinfoil.containers.tinfoil.dev": {}}}}}
     http = httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=hint)))
     b = tb.TinfoilBackend(KEY, http=http)
-    assert b.candidate_hosts("glm-5-3") == ["glm-5-3-inf99.tinfoil.containers.tinfoil.dev"] + tb.KNOWN_HOSTS["glm-5-3"]
+    # the router's list alone: the built-in hosts are a fallback for when no router gives one
+    assert b.candidate_hosts("glm-5-3") == ["glm-5-3-inf99.tinfoil.containers.tinfoil.dev"]
+    assert b.host_source == tb.FROM_ROUTER
     # a hint naming another repo is ignored entirely
     assert b.candidate_hosts("deepseek-v4-1-flash") == tb.KNOWN_HOSTS["deepseek-v4-1-flash"]
+    assert b.host_source == tb.FROM_BUILT_IN
 
 
 def test_unreachable_host_falls_through_but_failed_attestation_does_not(monkeypatch):
@@ -953,7 +956,7 @@ def test_many_hosts_skip_the_unreachable_quickly(monkeypatch):
     assert elapsed < 2.5, elapsed
     knocks = [e for e in log if e[1] == tb.PROBE_PATH]
     attests = [e for e in log if e[1] == "/.well-known/tinfoil-attestation"]
-    assert sorted(h for h, *_ in knocks) == sorted(set(GEMMA_DEAD + GEMMA_LIVE + tb.KNOWN_HOSTS["gemma4-31b"]))
+    assert sorted(h for h, *_ in knocks) == sorted(GEMMA_DEAD + GEMMA_LIVE)  # the router's list only
     # the knock carries nothing: no key, no nonce, and a short connect timeout
     assert all(auth is None and not params and connect == tb.PROBE_TIMEOUT.connect
                for _, _, params, auth, connect in knocks)

@@ -57,6 +57,7 @@ from .agent import (
     MODES,
     OUTDATED_NEXT,
     PERMISSION_EXIT,
+    UNREACHABLE_NEXT,
     VERIFICATION_NEXT,
     layout_unsupported,
     policy_outdated,
@@ -2042,6 +2043,8 @@ def _turn(agent, ui: UI, text: str) -> str | None:
             ui.warn(VERIFICATION_NEXT)
     elif result.status == "backend_error" and getattr(result, "dropped", False):
         ui.warn(DROP_NEXT)  # the network, not the enclave: the agent has said the partial reply was discarded
+    elif result.status == "backend_error" and getattr(result, "unreachable", False):
+        ui.warn(UNREACHABLE_NEXT)  # no host answered: the next message starts the host search over
     return result.status
 
 

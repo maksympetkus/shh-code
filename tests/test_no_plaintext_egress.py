@@ -26,9 +26,8 @@ from shh_code.memory import Memory, MemoryStore
 from shh_code.permissions import Permissions
 from shh_code.sessions import SessionStore
 from shh_code.ui import UI
-from test_tinfoil_backend import CERT, FakePin, FakeStream, verified
+from test_tinfoil_backend import CERT, HOST, FakePin, FakeStream, verified
 
-HOST = tb.KNOWN_HOSTS["glm-5-3"][0]
 KEY = "tf-test-key-not-real-000"
 PROMPT_MARK = "PROMPT-MARK-" + os.urandom(6).hex()
 FILE_MARK = "FILE-MARK-" + os.urandom(6).hex()
@@ -127,8 +126,9 @@ def test_no_private_byte_leaves_unsealed(monkeypatch, tmp_path):
     log: list = []
 
     def plain(request):
-        if request.url.path == "/.well-known/tinfoil-proxy":
-            return httpx.Response(404)
+        if request.url.path == "/.well-known/tinfoil-proxy":  # the router lists the host verified() attests
+            return httpx.Response(200, json={"models": {"glm-5-3": {"repo": tb.MODELS["glm-5-3"].repo,
+                                                                   "enclaves": {HOST: {}}}}})
         assert request.url.path == "/.well-known/tinfoil-attestation"
         return httpx.Response(200, json={"format": "v3"})
 
