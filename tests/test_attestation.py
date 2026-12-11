@@ -1,5 +1,6 @@
 """Attestation building blocks shared by the Tinfoil path (TDX quote parsing, DCAP, NVIDIA NRAS) against real
 captured evidence (see tdx_fixtures.py)."""
+import datetime as dt
 import json
 import sys
 import urllib.parse
@@ -54,7 +55,8 @@ PCS_PATHS = ["api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=90c06
 
 
 @pytest.fixture
-def pcs():
+def pcs(no_snapshot):
+    """Intel's hosts, with no bundled collateral snapshot: what these tests check is the fresh download."""
     return IntelPCS()
 
 
@@ -418,7 +420,7 @@ def test_dcap_unreachable_intel_is_a_hard_stop(quote, pcs, part):
     assert e.value.network is True
 
 
-@pytest.mark.parametrize("status,network", [(503, True), (429, True), (500, False), (404, False), (401, False)])
+@pytest.mark.parametrize("status,network", [(503, True), (429, True), (500, True), (404, False), (401, False)])
 def test_dcap_http_errors_are_a_hard_stop(quote, pcs, status, network):
     pcs.override["tcb"] = httpx.Response(status)
     with pytest.raises(dcap.DcapError, match=f"returned HTTP {status} for TCB info") as e:
@@ -667,9 +669,12 @@ def test_dcap_refuses_intel_cas_on_the_root_ca_crl(quote, pcs, monkeypatch, vict
         def get_revoked_certificate_by_serial_number(self, n):
             return object() if n == serial else None
     ours = Ours()
-    real = dcap._crl
-    monkeypatch.setattr(dcap, "_crl", lambda reply, issuer, now, what: ours if what == "root CA CRL"
-                        else real(reply, issuer, now, what))
+    real = dcap._crl_signed
+    monkeypatch.setattr(dcap, "_crl_signed", lambda reply, issuer, what: ours if what == "root CA CRL"
+                        else real(reply, issuer, what))
+    monkeypatch.setattr(dcap, "_next_update", lambda crl: PCS_TIME + 86400 if crl is ours else crl.next_update_utc
+                        .timestamp())
+    ours.last_update_utc = dt.datetime.fromtimestamp(PCS_TIME - 86400, dt.UTC)
     with pytest.raises(dcap.DcapError, match=msg + r" \(its serial number is on Intel's root CA CRL\)"):
         _verify(quote.raw, pcs)
 

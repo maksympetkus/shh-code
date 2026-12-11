@@ -34,7 +34,7 @@ from collections.abc import Callable
 import httpx
 
 from .. import ehbp, jsondepth, neterr, tlspin
-from ..attestation import ghcache, netretry, provenance, releasefloor, tinfoil as tfa
+from ..attestation import collateral, ghcache, netretry, provenance, releasefloor, tinfoil as tfa
 from ..keyfile import remember_secret
 from .htmltext import clean_untrusted
 from .mcp import McpClient, McpError, tool_structured, tool_text
@@ -196,7 +196,8 @@ class WebsearchEnclave:
     def __init__(self, api_key: str, *, host: str = DEFAULT_HOST, services=None,
                  http_factory: HttpFactory | None = None, nonce_source: Callable[[int], bytes] | None = None,
                  clock: Callable[[], float] | None = None, incognito: bool = False,
-                 withdrawn: Callable[[tfa.Withdrawn], bool] | None = None) -> None:
+                 withdrawn: Callable[[tfa.Withdrawn], bool] | None = None,
+                 stale: Callable[[collateral.Stale], bool] | None = None) -> None:
         if not api_key or not isinstance(api_key, str):
             raise ValueError("a Tinfoil API key is required")
         host = host.lower().rstrip(".")
@@ -215,10 +216,14 @@ class WebsearchEnclave:
         # asked whether to continue with a withdrawn release (the backend's WithdrawnPolicy.decide, so the
         # question works as it does for the model enclaves); None refuses every withdrawn release
         self._withdrawn = withdrawn
+        # asked whether expired revocation data may be used while its issuer is down (collateral.py; the backend's
+        # WithdrawnPolicy.decide_stale); None refuses it
+        self._stale = stale
         # rollback floors survive this run (attestation/releasefloor.py); incognito reads earlier runs' floors
         # but writes nothing
         releasefloor.persist(write=not incognito)
         ghcache.enable(disk=not incognito)  # GitHub release lookups, shared with the model backends
+        collateral.enable(disk=not incognito)  # AMD's and Intel's revocation and TCB data, likewise
         self._lock = threading.RLock()
         self._attested_at: float | None = None
         self._plain: httpx.Client | None = None
@@ -247,6 +252,8 @@ class WebsearchEnclave:
             svc = self._services(http)
         if svc is not None and svc.withdrawn is None:
             svc.withdrawn = self._withdrawn
+        if svc is not None and svc.stale is None:
+            svc.stale = self._stale
         return svc
 
     def verify(self) -> EnclaveSummary:

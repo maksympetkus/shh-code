@@ -4,8 +4,10 @@ verify_report() checks, in this order:
   - format: report version >= 2, ECDSA P-384 signature, signed by a VCEK (not a VLEK), VMPL 0;
   - guest policy: debugging and migration agents disallowed;
   - the VCEK -> ASK -> ARK chain (RSA-PSS SHA-384), where the ARK must be AMD's root for the
-    product named in the VCEK, pinned here by its public-key hash, and ASK/ARK are fetched by
-    the caller from AMD's KDS; the CRL signed by that ARK must be current and revoke neither;
+    product named in the VCEK, pinned here by its public-key hash; the ASK and ARK ship with
+    shh-code (bundled_collateral.AMD_CHAINS, see bundled_chain()) and are checked again on every
+    use; the CRL signed by that ARK must be current (or an expired one the user allowed while AMD
+    was not answering, see collateral.py) and revoke neither;
   - the VCEK is the one for this chip at this TCB: its hwID equals the report's chip id and its
     TCB extensions equal the report's reported_tcb;
   - the platform policy that Tinfoil publishes (Sigstore-signed, see provenance.py) for this
@@ -28,7 +30,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from . import netretry
+from . import collateral, netretry
 
 REPORT_LEN = 0x4A0
 SIGNED_LEN = 0x2A0
@@ -37,7 +39,7 @@ POLICY_DEBUG = 1 << 19
 POLICY_RESERVED_ONE = 1 << 17
 
 # sha256 of the SubjectPublicKeyInfo of AMD's root keys (ARK), as served by kdsintf.amd.com
-# /vcek/v1/<product>/cert_chain (fetched 2026-10-06).
+# /vcek/v1/<product>/cert_chain (fetched 2026-10-06; the bundled chains in bundled_collateral.py must match them).
 ARK_SPKI_SHA256 = {
     "Turin": "4f125410563a2ab9a50356f9243f6fe0b6f73de98603f53f90339c70e9d7ad08",
     "Genoa": "429a69c9422aa258ee4d8db5fcda9c6470ef15f8cd5a9cebd6cbc7d90b863831",
@@ -158,9 +160,9 @@ def _check_validity(cert: x509.Certificate, name: str, now: _dt.datetime) -> Non
         raise SnpError(f"{name} certificate is outside its validity period")
 
 
-def verify_chain(vcek: x509.Certificate, ask: x509.Certificate, ark: x509.Certificate,
-                 crl_der: bytes | None, now: _dt.datetime) -> str:
-    product = vcek_product(vcek)
+def check_roots(ask: x509.Certificate, ark: x509.Certificate, product: str, now: _dt.datetime) -> None:
+    """The ASK and ARK of `product`: the ARK is AMD's pinned root key and signed itself, the ARK signed the ASK,
+    and both are within their validity. Run on the bundled certificates every time they are used."""
     pin = ARK_SPKI_SHA256.get(product)
     if pin is None:
         raise SnpError(f"unknown AMD product {product!r}")
@@ -168,17 +170,51 @@ def verify_chain(vcek: x509.Certificate, ask: x509.Certificate, ark: x509.Certif
         raise SnpError(f"ARK is not AMD's pinned {product} root key")
     _pss_verify(ark, ark.tbs_certificate_bytes, ark.signature, "ARK self")
     _pss_verify(ark, ask.tbs_certificate_bytes, ask.signature, "ASK (by ARK)")
-    _pss_verify(ask, vcek.tbs_certificate_bytes, vcek.signature, "VCEK (by ASK)")
-    for cert, name in ((ark, "ARK"), (ask, "ASK"), (vcek, "VCEK")):
+    for cert, name in ((ark, "ARK"), (ask, "ASK")):
         _check_validity(cert, name, now)
-    if crl_der is None:
-        raise SnpError("no AMD certificate revocation list")
+
+
+def bundled_chain(product: str, now: _dt.datetime) -> tuple[x509.Certificate, x509.Certificate]:
+    """(ASK, ARK) of `product` as shipped with shh-code (bundled_collateral.AMD_CHAINS), after check_roots."""
+    from .bundled_collateral import AMD_CHAINS
+
+    pem = AMD_CHAINS.get(product)
+    if pem is None or product not in ARK_SPKI_SHA256:
+        raise SnpError(f"unknown AMD product {product!r}")
+    try:
+        ask, ark = x509.load_pem_x509_certificates(pem.encode("ascii"))
+    except ValueError:
+        raise SnpError(f"the bundled AMD certificates for {product} do not parse") from None
+    check_roots(ask, ark, product, now)
+    return ask, ark
+
+
+def check_crl(crl_der: bytes, ark: x509.Certificate) -> collateral.Checked:
+    """AMD's CRL signed by `ark` (already pinned), with its window; everything but the window is checked."""
     try:
         crl = x509.load_der_x509_crl(crl_der)
     except ValueError:
         raise SnpError("AMD CRL does not parse") from None
     _pss_verify(ark, crl.tbs_certlist_bytes, crl.signature, "CRL (by ARK)")
-    if crl.next_update_utc is None or crl.next_update_utc < now:
+    if crl.next_update_utc is None:
+        raise SnpError("AMD CRL has no nextUpdate")
+    return collateral.Checked(crl.last_update_utc.timestamp(), crl.next_update_utc.timestamp(), value=crl)
+
+
+def verify_chain(vcek: x509.Certificate, ask: x509.Certificate, ark: x509.Certificate,
+                 crl_der: bytes | None, now: _dt.datetime, *, crl_expired_ok: bool = False) -> str:
+    """crl_expired_ok: the CRL is an expired one the user allowed for this session while AMD was not answering
+    (collateral.py); its signature is still checked and what it revokes is still refused."""
+    product = vcek_product(vcek)
+    check_roots(ask, ark, product, now)
+    _pss_verify(ask, vcek.tbs_certificate_bytes, vcek.signature, "VCEK (by ASK)")
+    _check_validity(vcek, "VCEK", now)
+    if crl_der is None:
+        raise SnpError("no AMD certificate revocation list")
+    crl = check_crl(crl_der, ark).value
+    if crl.last_update_utc > now:
+        raise SnpError("AMD CRL is dated in the future (check this machine's clock)")
+    if crl.next_update_utc < now and not crl_expired_ok:
         raise SnpError("AMD CRL is out of date")
     with warnings.catch_warnings():  # AMD's VCEK serial numbers trip a cryptography deprecation warning
         warnings.simplefilter("ignore")
@@ -236,7 +272,7 @@ def check_policy(report: SnpReport, product: str, policy: dict) -> None:
 
 def verify_report(report: SnpReport, vcek: x509.Certificate, ask: x509.Certificate, ark: x509.Certificate,
                   crl_der: bytes | None, expected_report_data: bytes, now: _dt.datetime,
-                  policy: dict) -> SnpResult:
+                  policy: dict, *, crl_expired_ok: bool = False) -> SnpResult:
     if report.version < 2:
         raise SnpError(f"report version {report.version} is too old")
     if report.sig_algo != 1:
@@ -254,7 +290,7 @@ def verify_report(report: SnpReport, vcek: x509.Certificate, ask: x509.Certifica
     if not report.policy & POLICY_RESERVED_ONE:
         raise SnpError("guest policy reserved bit 17 is not set")
 
-    product = verify_chain(vcek, ask, ark, crl_der, now)
+    product = verify_chain(vcek, ask, ark, crl_der, now, crl_expired_ok=crl_expired_ok)
     hwid = _ext(vcek, "4")
     if not hwid or report.chip_id[:len(hwid)] != hwid or any(report.chip_id[len(hwid):]):
         raise SnpError("VCEK hwID is not this report's chip id")

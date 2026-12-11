@@ -157,6 +157,9 @@ def _old_param(snap: dict, static, p) -> str:
     return old
 
 
+OLD_OPTIONAL = {("Bash", "network")}  # required since 2026-12-10; optional at e45c85e
+
+
 def apply_old_descriptions(tools: dict) -> dict:
     """The same tools with their e45c85e description and parameter descriptions (where those differ); text an
     agent appends per session (the Agent tool's model list) is kept."""
@@ -172,6 +175,8 @@ def apply_old_descriptions(tools: dict) -> dict:
         params = [dataclasses.replace(p, description=_old_param(snap, static.get(name), p))
                   if _old_param(snap, static.get(name), p) != p.description else p
                   for p in tool.params if p.name in snap["params"]]
+        # a parameter made required since (Bash's network decision) was optional then
+        params = [dataclasses.replace(p, required=False) if (name, p.name) in OLD_OPTIONAL else p for p in params]
         desc = snap["description"] if snap["description"] != tool.description else tool.description
         out[name] = dataclasses.replace(tool, description=desc, params=params)
     return out

@@ -28,7 +28,7 @@ def run(archive, history, **args):
 
 def test_finds_compacted_text_with_its_position_and_source():
     archive = [{"role": "user", "content": "call the column ledger_v2, not ledger"},
-               *native("c1", "Bash", f"exit code: 1\n{ERROR}", command="pytest -q tests/test_cols.py")]
+               *native("c1", "Bash", f"exit code: 1\n{ERROR}", network=False, command="pytest -q tests/test_cols.py")]
     out = run(archive, [{"role": "user", "content": "carry on"}], query="ledger_v1")
     assert out.startswith('1 match for "ledger_v1" in 4 messages (3 compacted away, 1 in view):')
     assert "[#3 · turn 1 · Bash(pytest -q tests/test_cols.py) result · compacted away]" in out and ERROR in out
@@ -106,7 +106,7 @@ def test_keys_are_redacted_and_shh_tags_defused(monkeypatch):
 
 def _agent(tmp_path, **kw):
     left = ["SUMMARY-ONE"]
-    script = {"run tests": [("", [tc("Bash", "b1", command="echo")]), "it failed"],
+    script = {"run tests": [("", [tc("Bash", "b1", network=False, command="echo")]), "it failed"],
               "q1": ["a1"], "q2": ["a2"], "q3": ["a3"]}
 
     def respond(messages, kw_, backend):

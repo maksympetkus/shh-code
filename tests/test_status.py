@@ -113,7 +113,7 @@ def test_status_cleared_before_permission_prompt(tmp_path):
         seen.append((ui.status.visible, ui.status.phase, err.getvalue().endswith(CLEAR + "\033[?25h")))
         return "n"
 
-    b = NativeBackend([("", [tc("Bash", "c1", command="echo hi")], None), ("done", [], None)])
+    b = NativeBackend([("", [tc("Bash", "c1", network=False, command="echo hi")], None), ("done", [], None)])
     agent = Agent(b, Permissions(interactive=True, input_fn=answer), ui, cwd=tmp_path)
     b.on_status(WAIT)  # as a real backend would while the request is out
     assert ui.status.visible

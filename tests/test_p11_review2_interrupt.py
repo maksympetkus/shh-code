@@ -10,9 +10,9 @@ def test_finished_sub_agent_keeps_its_report_after_ctrl_c_at_a_later_prompt(tmp_
     def answer(q):
         raise KeyboardInterrupt
 
-    first = ("", [tc("Agent", "a1", description="one", prompt="job one"), tc("Bash", "b1", command="touch x"),
+    first = ("", [tc("Agent", "a1", description="one", prompt="job one"), tc("Bash", "b1", network=False, command="touch x"),
                   tc("Agent", "a2", description="two", prompt="job two")]) if native else \
-        emu("Agent", description="one", prompt="job one") + emu("Bash", command="touch x") + \
+        emu("Agent", description="one", prompt="job one") + emu("Bash", network=False, command="touch x") + \
         emu("Agent", description="two", prompt="job two")
     agent, b, out, prompts = make(tmp_path, {
         "go": [first],
@@ -37,9 +37,9 @@ def test_started_sub_agent_cut_off_by_ctrl_c_says_its_result_was_discarded(tmp_p
     agent, b, out, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")])],
-        "job one": [("", [tc("Bash", "b1", command="touch x")])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="touch x")])],
         # still waiting for its own prompt at the Ctrl-C (a sub-agent that had finished would keep its report)
-        "job two": [("", [tc("Bash", "b2", command="touch y")])],
+        "job two": [("", [tc("Bash", "b2", network=False, command="touch y")])],
     }, answers=answer)
     assert agent.run_turn("go").status == "cancelled"
     res = [m["content"] for m in agent.history if m["role"] == "tool"]

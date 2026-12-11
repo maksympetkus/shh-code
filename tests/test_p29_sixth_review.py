@@ -12,7 +12,7 @@ TRICK = "echo \\ \nrm -rf src"  # runs `echo ' '` and then `rm -rf src`, not one
 
 
 def test_a_bash_command_line_ending_in_a_space_gets_our_note(tmp_path, capsys):
-    agent, backend, out, err = make_agent(tmp_path, [call("Bash", command=TRICK), "ok"])
+    agent, backend, out, err = make_agent(tmp_path, [call("Bash", network=False, command=TRICK), "ok"])
     agent.permissions.input_fn = lambda q: "n"
     agent.run_turn("go")
     written = capsys.readouterr().out
@@ -21,12 +21,12 @@ def test_a_bash_command_line_ending_in_a_space_gets_our_note(tmp_path, capsys):
 
 def test_the_unsandboxed_question_carries_the_note(tmp_path, capsys, monkeypatch):
     asked = []
-    agent, backend, out, err = make_agent(tmp_path, [call("Bash", command="ls\t-l\nx", sandbox=False), "ok"])
+    agent, backend, out, err = make_agent(tmp_path, [call("Bash", network=False, command="ls\t-l\nx", sandbox=False), "ok"])
     monkeypatch.setattr(type(agent.permissions.bash_sandbox), "available", lambda self: (True, "test"))
     agent.permissions.input_fn = lambda q: asked.append(q) or "n"
     agent.run_turn("go")
     written = capsys.readouterr().out
-    assert asked == ["Run it unsandboxed? [y]es / [n]o: "]
+    assert asked == ["Run it unsandboxed? [y]es / [n]o, another way / [s]top: "]
     assert "  $ ls\t-l\n    x\n  (line 1 has a tab)\n" in written
 
 
@@ -43,7 +43,7 @@ def test_the_network_question_carries_the_note(tmp_path, capsys, monkeypatch):
 
 def test_a_sub_agent_bash_question_carries_the_note(tmp_path):
     agent, *_ = make_agent(tmp_path, ["ok"])
-    detail = agent._permission_detail("Bash", {"command": TRICK})
+    detail = agent._permission_detail("Bash", {"network": False, "command": TRICK})
     perms, asked = plain_perms(80)
     sub, _ = _sub(perms)
     sub.check("Bash", "Bash(...)", detail)
@@ -52,7 +52,7 @@ def test_a_sub_agent_bash_question_carries_the_note(tmp_path):
 
 def test_no_note_without_blanks_at_a_line_end_or_tabs(tmp_path):
     agent, *_ = make_agent(tmp_path, ["ok"])
-    assert agent._permission_detail("Bash", {"command": "echo a\n\necho b\n"}) == "  $ echo a\n    \n    echo b\n    "
+    assert agent._permission_detail("Bash", {"network": False, "command": "echo a\n\necho b\n"}) == "  $ echo a\n    \n    echo b\n    "
     assert "(" not in plain_write_detail("a.py", "x = 1\n\ny = 2\n").split("\n", 1)[1]
 
 

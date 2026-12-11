@@ -74,7 +74,7 @@ def test_every_search_is_asked_with_the_exact_query_backend_and_who_sees_it(tmp_
     for p in prompts:
         assert "via the Tinfoil websearch enclave (websearch.tinfoil.sh)" in p
         assert f"who sees it: {SEES_TINFOIL_SEARCH}" in p
-        assert p.endswith("Send this search? [y]es / [n]o / [a]lways for WebSearch via tinfoil this session: ")
+        assert p.endswith("Send this search? [y]es / [n]o, another way / [s]top / [a]lways for WebSearch via tinfoil this session: ")
     assert [s[1] for s in fake.sent] == ["first query", "second query"]
     assert all(r.startswith(WEB_RESULT_OPEN) for r in tool_results(agent))
 
@@ -86,11 +86,11 @@ def test_exact_tinfoil_search_prompt(tmp_path):
         "WebSearch via the Tinfoil websearch enclave (websearch.tinfoil.sh)\n"
         "  query: tinfoil enclaves\n"
         "  who sees it: Exa sees the redacted query from Tinfoil's IP\n"
-        "Send this search? [y]es / [n]o / [a]lways for WebSearch via tinfoil this session: "]
+        "Send this search? [y]es / [n]o, another way / [s]top / [a]lways for WebSearch via tinfoil this session: "]
 
 
 def test_denial_ends_the_turn_and_sends_nothing(tmp_path):
-    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [search("c1"), fetch("c2")])]}, answers=["n"])
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [search("c1"), fetch("c2")])]}, answers=["s"])
     result = agent.run_turn("go")
     assert result.status == "denied" and result.tool == "WebSearch"
     assert fake.sent == [] and len(prompts) == 1
@@ -121,7 +121,7 @@ def test_always_for_local_fetch_does_not_cover_plain_http(tmp_path):
         routing=routing, answers=["a", "y", "y"])
     assert agent.run_turn("go").status == "done"
     assert len(prompts) == 3  # c1 (always), c2 (http: asked), c3 covered, c4 (http: asked again)
-    assert "[a]lways" not in prompts[1] and prompts[1].endswith("[y]es / [n]o: ")
+    assert "[a]lways" not in prompts[1] and prompts[1].endswith("[y]es / [n]o, another way / [s]top: ")
     assert "plain http://" in prompts[1] and f"who sees it: {SEES_LOCAL_FETCH}" in prompts[0]
     assert [(s[1], s[2]) for s in fake.sent] == [("https://example.org/", False), ("http://plain.example/", True),
                                                  ("https://b.example/", False), ("http://plain.example/", True)]
@@ -239,7 +239,7 @@ def test_control_characters_are_shown_escaped(tmp_path):
 def test_fallback_is_asked_separately_and_a_no_stops(tmp_path):
     fake = FakeWeb(tinfoil_fetch_error=WebError("exa could not reach the site"))
     agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake,
-                                            answers=["y", "n"])
+                                            answers=["y", "s"])
     result = agent.run_turn("go")
     assert result.status == "denied" and fake.sent == []
     assert len(prompts) == 2
@@ -248,7 +248,7 @@ def test_fallback_is_asked_separately_and_a_no_stops(tmp_path):
         "Fall back to fetching the page directly from this machine?\n"
         "  url: https://example.org/\n"
         "  who sees it: the site sees the URL and your IP; your DNS resolver sees the host name and your IP\n"
-        "Fetch it from this machine? [y]es / [n]o: ")
+        "Fetch it from this machine? [y]es / [n]o, another way / [s]top: ")
     entry = agent.web_log[0]
     assert entry["fallback"]["approved"] is False and entry["status"] == "denied"
 
@@ -282,7 +282,7 @@ def test_unverified_enclave_is_an_error_and_search_never_falls_back(tmp_path):
 
 def test_unverified_enclave_on_fetch_asks_before_any_local_fallback(tmp_path):
     fake = FakeWeb(verify_error=EnclaveUnverified("bad quote"))
-    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake, answers=["y", "n"])
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake, answers=["y", "s"])
     assert agent.run_turn("go").status == "denied"
     assert fake.sent == [] and "the websearch enclave failed attestation (bad quote)" in prompts[1]
 
@@ -320,7 +320,7 @@ def test_sub_agent_web_calls_are_asked_on_the_main_thread(tmp_path):
 def test_sub_agent_denial_stops_the_batch(tmp_path):
     agent, model, fake, prompts, _ = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="look", prompt="find x")])],
-        "find x": [("", [search("s1")])]}, answers=["n"])
+        "find x": [("", [search("s1")])]}, answers=["s"])
     assert agent.run_turn("go").status == "denied" and fake.sent == []
 
 
@@ -513,7 +513,7 @@ def test_redirect_to_another_host_is_asked_again_with_the_new_url(tmp_path):
     assert "https://example.org/ redirects to another site" in prompts[1]
     assert "url: https://elsewhere.example/page" in prompts[1] and SEES_LOCAL_FETCH in prompts[1]
     assert prompts[1].endswith("Follow the redirect and fetch this page? "
-                               "[y]es / [n]o / [a]lways for WebFetch via local this session: ")
+                               "[y]es / [n]o, another way / [s]top / [a]lways for WebFetch via local this session: ")
     assert [s[1] for s in fake.sent] == ["https://example.org/", "https://elsewhere.example/page"]
     assert agent.web_log[0]["redirects"] == [{"url": "https://elsewhere.example/page", "approved": True}]
 
@@ -521,7 +521,7 @@ def test_redirect_to_another_host_is_asked_again_with_the_new_url(tmp_path):
 def test_a_no_to_the_redirect_sends_nothing_to_the_new_host(tmp_path):
     fake = Redirecting({"https://example.org/": "https://elsewhere.example/page"})
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake,
-                                          routing=Routing(fetch="local"), answers=["y", "n"])
+                                          routing=Routing(fetch="local"), answers=["y", "s"])
     result = agent.run_turn("go")
     assert result.status == "denied" and [s[1] for s in fake.sent] == ["https://example.org/"]
     assert agent.web_log[0]["status"] == "denied" and agent.web_log[0]["redirects"][0]["approved"] is False
@@ -537,7 +537,7 @@ def test_always_for_local_fetch_covers_the_redirect_but_not_in_the_fallback(tmp_
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=fake,
                                           answers=["y", "y", "y"])
     assert agent.run_turn("go").status == "done" and len(prompts) == 3
-    assert prompts[2].endswith("Follow the redirect and fetch this page? [y]es / [n]o: ")
+    assert prompts[2].endswith("Follow the redirect and fetch this page? [y]es / [n]o, another way / [s]top: ")
 
 
 def test_redirect_to_an_internal_host_is_refused_unasked(tmp_path):
@@ -556,7 +556,7 @@ def test_a_redirect_to_plain_http_is_asked_again_with_the_http_warning(tmp_path)
                                           routing=Routing(fetch="local"), answers=["a", "y"])
     assert agent.run_turn("go").status == "done" and len(prompts) == 2  # an earlier "always" does not cover http
     assert "https://example.org/ redirects to plain http://" in prompts[1] and "plain http://: the page" in prompts[1]
-    assert prompts[1].endswith("Follow the redirect and fetch this page? [y]es / [n]o: ")
+    assert prompts[1].endswith("Follow the redirect and fetch this page? [y]es / [n]o, another way / [s]top: ")
     assert fake.sent[-1] == ("local_fetch", "http://example.org/plain", True)
 
 
@@ -630,7 +630,7 @@ def test_always_for_proxy_dns_covers_that_host_only(tmp_path):
 def test_a_no_to_proxy_dns_sends_nothing(tmp_path):
     fake = NoLocalDNS({"example.org"})
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake,
-                                          routing=Routing(fetch="local"), answers=["y", "n"])
+                                          routing=Routing(fetch="local"), answers=["y", "s"])
     assert agent.run_turn("go").status == "denied" and fake.sent == []
     assert agent.web_log[0]["proxy_dns"] == [{"host": "example.org", "approved": False}]
 

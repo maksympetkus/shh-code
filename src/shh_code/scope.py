@@ -1,12 +1,12 @@
 """Where the file tools may go: the session's allowed directories, and paths that are always refused.
 
-Allowed directories ("roots"): the project directory (the real path of the directory shh-code was started
-in, the same one sessions are filed under, recorder.project_root), every --add-dir PATH, the user settings'
-sandbox.additional_dirs, and whatever the user adds during the session with /add-dir. A path outside them is not
-refused: the agent asks the user first (agent.py, Permissions.ask_path) with [y]es once / [n]o / [a]lways for
-that directory this session. "always" is a grant for the file tools only, and only for that kind of access (a
-read answer lets them read there, a write answer read and write); it never widens what Bash may write. --yes and
---allow-* never answer that question, and without a terminal the call is denied.
+Allowed directories ("roots"): the project directory (the real path of the directory shh-code was started in, the same
+one sessions are filed under, recorder.project_root), every --add-dir PATH, the user settings' sandbox.additional_dirs,
+and whatever the user adds during the session with /add-dir. A path outside them is not refused: the agent asks the user
+first (agent.py, Permissions.ask_path) with [y]es once / [n]o, another way / [s]top / [a]lways for that directory this
+session. "always" is a grant for the file tools only, and only for that kind of access (a read answer lets them read
+there, a write answer read and write); it never widens what Bash may write. --yes and --allow-* never answer that
+question, and without a terminal the call is denied.
 
 Always refused (REFUSED below, plus shh-code's own home ~/.shh and SHH_HOME, its cache, and the API key, cache
 secret and session key files of keyfile.is_key_file;
@@ -39,6 +39,7 @@ import fnmatch
 import functools
 import glob
 import os
+import re
 import stat
 import sys
 import threading
@@ -120,6 +121,28 @@ SETTINGS_REASON = "refused in settings (sandbox.refused_paths)"
 OWN_CODE_REASON = "shh-code's own installation"
 OWN_CODE_LINK_REASON = f"a hard link into {OWN_CODE_REASON}"
 OWN_CODE_REASONS = frozenset({OWN_CODE_REASON, OWN_CODE_LINK_REASON})
+PROC_REASON = "a process's environment, command line, memory or open files, which can hold API keys and secrets"
+# Refused outright for every file tool, before any question, on the path as written and on its real path:
+# /proc/<pid>/, /proc/self/ and /proc/thread-self/ (and their task/<tid>/ forms) followed by environ, cmdline,
+# mem, maps or fd (the directory and everything in it), and /dev/fd with everything in it (a process's own open
+# files: /proc/self/fd on Linux, the same view on macOS, which has no /proc). Nothing else under /proc or /dev.
+_PROC_SECRET = re.compile(r"/proc/(?:\d+|self|thread-self)(?:/task/\d+)?/(?:environ|cmdline|mem|maps|fd)(?:/.*)?"
+                          r"|/dev/fd(?:/.*)?", re.IGNORECASE)
+
+
+# what a glob is tried against (a Glob pattern such as /proc/*/environ or /dev/fd/*)
+_PROC_SAMPLES = tuple(f"/proc/{p}/{f}" for p in ("1", "self", "thread-self", "1/task/1")
+                      for f in ("environ", "cmdline", "mem", "maps", "fd", "fd/0")) + ("/dev/fd", "/dev/fd/0")
+
+
+def process_info_reason(path: str | os.PathLike) -> str | None:
+    """PROC_REASON for an absolute, normalised path that reads a process's secrets (_PROC_SECRET), or for a glob
+    that can match one (fnmatch, so * also matches /), else None."""
+    p = os.fspath(path)
+    p = "/" + p.lstrip("/") if p.startswith("/") else p
+    if _has_magic(p):
+        return PROC_REASON if any(fnmatch.fnmatchcase(sample, p) for sample in _PROC_SAMPLES) else None
+    return PROC_REASON if _PROC_SECRET.fullmatch(p) else None
 OWN_CODE_HELP = ("The file tools never change the code, interpreter or environment the running shh-code comes "
                  "from, and the user cannot approve it: a change there would alter the program that decides on "
                  "the next tool call. To work on shh-code's own source, run a separate install of shh-code against "
@@ -637,6 +660,9 @@ class Scope:
         if reason:
             return reason
         real = os.path.realpath(lexical) if real is None else real
+        reason = process_info_reason(real)  # a symlink in the project pointing at /proc/1/environ
+        if reason:
+            return reason
         compiled = self.compiled()
         reason = _match(_fold(real, self.case_insensitive), compiled)
         if reason:
@@ -674,7 +700,10 @@ class Scope:
 
     def lexical_reason(self, path: str | os.PathLike) -> str | None:
         """The table's verdict on a path as written (made absolute, nothing resolved or touched)."""
-        return _match(_fold(os.path.abspath(os.fspath(path)), self.case_insensitive), self.compiled())
+        absolute = os.path.abspath(os.fspath(path))
+        if process_info_reason(absolute):
+            return PROC_REASON
+        return _match(_fold(absolute, self.case_insensitive), self.compiled())
 
     def contains(self, real: str | os.PathLike) -> bool:
         """Whether a real path is inside one of the allowed directories."""
@@ -696,6 +725,8 @@ class Scope:
     def has_refused_below(self, real_dir: str) -> bool:
         """Whether some refused path lies under this real directory (a walk then checks every entry)."""
         d = _fold(real_dir.rstrip("/") + "/", self.case_insensitive)
+        if d in ("/", "/proc/", "/dev/") or d.startswith(("/proc/", "/dev/fd/")):  # _PROC_SECRET
+            return True
         compiled = self.compiled()
         return any(p.startswith(d) or d == "/" for p, _ in compiled.plain) or \
             any(p.startswith(d) or d == "/" for p, _ in compiled.globs)
@@ -952,10 +983,14 @@ def call_targets(name: str, args: dict, cwd: Path) -> list[Target]:
                 out.append(Target(p, verb))
     elif name in _DIR_ARGS:
         p = _abs(args.get("path"), cwd) or Path(cwd)
+        whole = None
         if name == "Glob" and isinstance(args.get("pattern"), str):
-            lead, _rest = split_glob(args["pattern"].strip())
+            lead, rest = split_glob(args["pattern"].strip())
             if lead:
                 p = Path(os.path.expanduser(lead)) if lead.startswith("~") else p / lead
+            whole = os.path.join(p, rest) if rest else None
+        if whole is not None and process_info_reason(whole):  # /proc/*/environ: refused, never asked about
+            out.append(Target(Path(whole), _DIR_ARGS[name]))
         out.append(Target(p, _DIR_ARGS[name]))
     elif name == "Git":
         from .safetools import git_targets

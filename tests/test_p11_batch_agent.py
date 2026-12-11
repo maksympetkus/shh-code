@@ -78,7 +78,7 @@ def test_gated_calls_are_prompted_one_at_a_time_in_order(tmp_path, native, capsy
     agent, b, out = batch_agent(tmp_path, lambda tag: f"probe {tag}", batch, native=native, answers=answer)
     assert agent.run_turn("go").ok
     written = capsys.readouterr().out  # the summary is written above each question, the question names the tool
-    assert len(prompts) == 2 and all(p == "Allow Write? [y]es / [n]o / [a]lways for Write: " for p in prompts)
+    assert len(prompts) == 2 and all(p == "Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: " for p in prompts)
     assert 0 <= written.index("call: Write(a)\n") < written.index("call: Write(b)\n")
     r = results(agent, native)
     assert r[1] == "probe x" and r[3] == "probe y" and (tmp_path / "a").exists() and (tmp_path / "b").exists()
@@ -90,7 +90,7 @@ def test_denial_skips_every_later_call(tmp_path, native):
 
     batch = [("Write", {"path": "f", "content": "x"}), ("Probe", {"tag": "a"}), ("Probe", {"tag": "b"})]
     agent, b, out = batch_agent(tmp_path, lambda tag: ran.append(tag) or f"probe {tag}", batch, native=native,
-                                answers=lambda q: "n")
+                                answers=lambda q: "s")
     r = agent.run_turn("go")
     assert r.status == "denied" and len(b.requests) == 1
     res = results(agent, native)

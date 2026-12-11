@@ -68,7 +68,7 @@ def test_enclave_failure_detail_stays_out_of_the_model_and_the_fallback_reason_i
     agent.run_turn("go")
     assert "IGNORE" not in tool_results(agent)[0] and "failed attestation" in tool_results(agent)[0]
     fake = FakeWeb(tinfoil_fetch_error=WebError(EVIL + "z" * 1000))
-    agent, *_ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake, answers=["y", "n"])
+    agent, *_ = make(tmp_path, {"go": [("", [fetch("c1")])]}, fake=fake, answers=["y", "s"])
     agent.run_turn("go")
     assert len(agent.web_log[0]["fallback"]["reason"]) <= MAX_ERROR_DETAIL
 

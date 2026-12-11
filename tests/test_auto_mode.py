@@ -226,13 +226,13 @@ def test_p_auto_writes_like_yes(env, capsys):  # noqa: F811
 
 
 def test_p_auto_runs_bash_like_allow_bash(env, capsys):  # noqa: F811
-    env.use(PoolBackend([call("Bash", command="touch ran.txt"), "done"]))
+    env.use(PoolBackend([call("Bash", network=False, command="touch ran.txt"), "done"]))
     assert env.run("-p", "run it", "--auto") == cli.EXIT_OK
     assert (env.project / "ran.txt").exists() and capsys.readouterr().out.strip() == "done"
 
 
 def test_p_auto_still_denies_bash_outside_the_sandbox(env, capsys):  # noqa: F811
-    env.use(PoolBackend([call("Bash", command="touch ran.txt", sandbox=False), "never sent"]))
+    env.use(PoolBackend([call("Bash", network=False, command="touch ran.txt", sandbox=False), "never sent"]))
     assert env.run("-p", "run it", "--auto") == cli.EXIT_DENIED
     assert not (env.project / "ran.txt").exists()
 

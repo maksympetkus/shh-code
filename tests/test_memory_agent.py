@@ -131,8 +131,8 @@ def test_update_prompt_shows_a_diff_and_delete_shows_what_goes(tmp_path):
 def test_always_covers_that_tool_only_and_only_this_session(tmp_path):
     m = mem(tmp_path)
     replies = [write_call(title="one"), "ok", write_call(title="two"), "ok",
-               call("MemoryDelete", id="IDHERE"), call("Bash", command="echo hi")]  # denials: no 2nd round
-    a, backend, prompts, _ = agent_with(tmp_path, replies, m, answers=["a", "n", "n"])
+               call("MemoryDelete", id="IDHERE"), call("Bash", network=False, command="echo hi")]  # denials: no 2nd round
+    a, backend, prompts, _ = agent_with(tmp_path, replies, m, answers=["a", "s", "s"])
     a.run_turn("first")
     a.run_turn("second")
     assert len(prompts) == 1 and {e.title for e in m.store.all()} == {"one", "two"}
@@ -142,14 +142,14 @@ def test_always_covers_that_tool_only_and_only_this_session(tmp_path):
     assert a.run_turn("run bash").status == "denied"  # nor Bash
     assert len(prompts) == 3 and "[a]lways for Bash" in prompts[2]
     # a new run (new Permissions) asks again
-    b, _, prompts2, _ = agent_with(tmp_path, [write_call(title="three"), "ok"], m, answers=["n"])
+    b, _, prompts2, _ = agent_with(tmp_path, [write_call(title="three"), "ok"], m, answers=["s"])
     assert b.run_turn("again").status == "denied" and len(prompts2) == 1
 
 
 def test_denial_is_final_and_skips_the_rest_of_the_batch(tmp_path):
     m = mem(tmp_path)
     a, backend, prompts, out = agent_with(
-        tmp_path, [write_call(title="one") + write_call(title="two") + call("Read", path="x")], m, answers=["n"])
+        tmp_path, [write_call(title="one") + write_call(title="two") + call("Read", path="x")], m, answers=["s"])
     result = a.run_turn("save both")
     assert result.status == "denied" and result.tool == "MemoryWrite"
     assert len(prompts) == 1 and len(backend.requests) == 1  # no further model round

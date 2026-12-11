@@ -125,7 +125,8 @@ def test_bash_description_in_the_sandbox(tmp_path, monkeypatch):
     tool = _bash_tool(tmp_path)
     assert tool is TOOLS["Bash"] and tool.description == bash_description()
     desc = tool.description
-    assert "Commands run in an OS sandbox" in desc and "No network unless the call sets network: true" in desc
+    assert "Commands run in an OS sandbox" in desc
+    assert "Every call says network: true or false; true needs the user's approval." in desc
     assert "session cache" in desc and "TMPDIR: private to the command, deleted afterwards" in desc
     assert "Linux kills them when the command ends" in desc and "outlive" not in desc
     assert "holds stdout makes the call wait until the timeout" in desc
@@ -134,10 +135,11 @@ def test_bash_description_in_the_sandbox(tmp_path, monkeypatch):
     assert "do not retry them, in or out of the sandbox; give the user the command instead." in desc
     assert "Read, not cat" not in desc and "show the user what changed" in desc
     assert "Existing .git directories are read-only" in desc
-    assert "must approve" in _param(tool, "network")
+    assert "needs the user's approval" in _param(tool, "network")
     net = _bash_tool(tmp_path, network_default=True)
-    assert "Set network: true only for commands that need it (this session does not ask)." in net.description
-    assert "granted without asking" not in net.description and "No network unless" not in net.description
+    assert ("Every call says network: true or false; true only for commands that need it (this session does not "
+            "ask).") in net.description
+    assert "granted without asking" not in net.description and "needs the user's approval" not in net.description
     assert "network is on" not in net.description and "Existing .git directories are read-only" in net.description
     assert "this session does not ask" in _param(net, "network") and "approve" not in _param(net, "network")
     assert _param(net, "sandbox") == _param(tool, "sandbox")

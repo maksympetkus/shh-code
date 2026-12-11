@@ -8,10 +8,11 @@ The document (GET /.well-known/tinfoil-attestation?nonce=<64 hex>) carries:
   device_evidence  base64 JSON: one NVIDIA evidence blob per GPU, each carrying our nonce
   collateral       the AMD VCEK, and Sigstore bundles for the code release and the platform
                    endorsements (reference measurements and hardware policies). The document also
-                   carries an AMD CRL, but we fetch the CRL from AMD ourselves.
+                   carries an AMD CRL, but we take the CRL from AMD ourselves (collateral.py keeps it
+                   within its signed window); AMD's ASK and ARK ship with shh-code.
 
 Everything is checked here before the keys are used; any failed step raises AttestationFailed with
-the checks done so far. Network lookups (AMD KDS, Intel's DCAP collateral from Intel PCS, NVIDIA NRAS,
+the checks done so far. Network lookups (AMD KDS for the CRL, Intel's DCAP collateral from Intel PCS, NVIDIA NRAS,
 GitHub releases, the Sigstore trust root) go through injectable callables so tests run offline.
 """
 from __future__ import annotations
@@ -34,6 +35,7 @@ from .. import jsondepth, neterr
 from ..backends.base import Check
 from . import (
     builtin_floors,
+    collateral,
     configlayout,
     configpolicy,
     dcap,
@@ -129,6 +131,8 @@ SESSION_TTL_SECONDS = 30 * 60
 # provider can still roll the enclave back to the listed release before it.
 WITHDRAWN_LEAD = "The provider has withdrawn release"
 KDS = "https://kdsintf.amd.com/vcek/v1"
+KDS_SERVICE = "AMD's certificate service (kdsintf.amd.com)"  # named this way when it does not answer
+MAX_AMD_CRL = 1024 * 1024  # AMD's CRLs were 0.9 KB in December 2026
 NO_GPU_CHECK = "no GPU (CPU-only enclave)"
 GPU_MODE_CHECK = "GPUs in an accepted confidential mode"
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -136,17 +140,21 @@ _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 class AttestationFailed(Exception):
     def __init__(self, message: str, checks: list[Check], *, network: bool = False,
-                 model_text: str | None = None) -> None:
+                 model_text: str | None = None, service: str | None = None, detail: str | None = None) -> None:
         super().__init__(message)
         self.checks = checks
         # the message without text taken from Intel's replies (dcap.DcapError.model_text), for the model. The
         # checks quote enclave text only capped and ASCII-escaped; as a second line of defence, control and
         # format characters (bidi overrides, zero-width marks) are escaped here before anything reaches the model
         self.model_text = model_safe(message if model_text is None else model_text)
-        # the failing check could not get an answer from a service it needs (a timeout or a broken connection
-        # to AMD, Intel, NVIDIA or GitHub), rather than finding something wrong. Still a failure: only the
-        # backend's search for a host on a newer release treats it as "this host could not be checked"
+        # the failing check could not get an answer from a service it needs (a timeout, a broken connection or
+        # an unavailable answer such as HTTP 500 from AMD, Intel, NVIDIA or GitHub), rather than finding something
+        # wrong. The host was not checked, so it is never used: the backend moves on to the next host, which has
+        # to pass every check in full. `service` and `detail` (netretry.Unanswered) name the service and say
+        # what it did, in our own words; None when the failure did not say
         self.network = network
+        self.service = service if network else None
+        self.detail = detail if network else None
 
 
 def model_safe(text: str, limit: int = 2000) -> str:
@@ -280,6 +288,9 @@ class Verified:
     gpu_mode: str = ""
     # the withdrawn releases the user chose to continue with, in plain words, for the audit record and /attest
     withdrawn: tuple[str, ...] = ()
+    # expired revocation lists or TCB data the user allowed while their issuer was not answering (collateral.Stale
+    # .short), for the check list, the audit record and /attest
+    stale: tuple[str, ...] = ()
     # the entries of `grace` that are older releases still in the list (the rest are withdrawn ones)
     older: tuple[str, ...] = ()
     platform_tag: str = ""  # the platform endorsements' release (platform-vX.Y.Z)
@@ -307,7 +318,8 @@ class Verified:
 
 
 def _dcap_local(quote: bytes, http: httpx.Client, now: float) -> dcap.DcapResult:
-    """Tinfoil never takes a remote DCAP verdict: dcap-qvl must be installed."""
+    """Tinfoil never takes a remote DCAP verdict: dcap-qvl must be installed. (Services.dcap_verify's default
+    calls dcap.verify_quote with the expired-collateral question as well; this is the same without it.)"""
     return dcap.verify_quote(quote, http, now)
 
 
@@ -412,42 +424,73 @@ class Services:
     withdrawn: Callable[[Withdrawn], bool] | None = None
     # asked about a model's release line this install has not accepted yet (NewLine); None, or False, refuses it
     new_line: Callable[[NewLine], bool] | None = None
-    dcap_verify: Callable[[bytes, httpx.Client, float], dcap.DcapResult] = _dcap_local
+    # None: dcap.verify_quote with this Services' stale, note and stale_used (tests put a fake here)
+    dcap_verify: Callable[[bytes, httpx.Client, float], dcap.DcapResult] | None = None
     nras_verify: Callable[..., nras.GpuResult] = nras.verify_gpus
     progress: Callable[[str], None] | None = None  # told the name of each check before it runs
     # False: a passing attestation records no release floor; the caller records the chosen host's with
     # record_floors() once it has picked one (the backend attests more than one host when preferring the latest)
     record_floors: bool = True
+    # asked whether an expired revocation list or TCB data may be used for this session while its issuer is not
+    # answering (collateral.Stale); None, or False, refuses it. The backend's WithdrawnPolicy.decide_stale
+    stale: Callable[[collateral.Stale], bool] | None = None
+    # the expired pieces the user allowed during this attestation (filled in by amd_crl and dcap_verify)
+    stale_used: list[collateral.Stale] = field(default_factory=list)
+    note: Callable[[str], None] | None = None  # a dim note (a skipped daily refresh, a damaged saved copy)
 
     def amd_chain(self, product: str) -> tuple[x509.Certificate, x509.Certificate]:
-        if product not in sevsnp.ARK_SPKI_SHA256:
-            raise sevsnp.SnpError(f"unknown AMD product {product!r}")
-        try:
-            r = netretry.fetch(lambda: self.http.get(f"{KDS}/{product}/cert_chain", timeout=60))
-        except httpx.HTTPError as e:
-            raise sevsnp.SnpError(neterr.unreachable("AMD KDS (kdsintf.amd.com)", e),
-                                  network=netretry.no_answer(e)) from None
-        if r.status_code != 200:
-            raise sevsnp.SnpError(f"AMD KDS returned HTTP {r.status_code}", network=netretry.busy(r.status_code))
-        try:
-            ask, ark = x509.load_pem_x509_certificates(r.content)
-        except ValueError:
-            raise sevsnp.SnpError("AMD KDS did not return an ASK and ARK") from None
-        return ask, ark
+        """(ASK, ARK) of the product: the certificates that ship with shh-code (bundled_collateral.AMD_CHAINS),
+        checked on every use against the pinned ARK key, their signatures and their validity. AMD's KDS is not
+        asked for them."""
+        return sevsnp.bundled_chain(product, _dt.datetime.fromtimestamp(self.now(), _dt.UTC))
 
     def amd_crl(self, product: str) -> bytes:
-        """AMD's current CRL for the product, from AMD itself (not from the enclave's collateral)."""
+        """AMD's CRL for the product, from AMD itself (not from the enclave's collateral): a copy inside its
+        window, fetched again at most once a day, or a fresh one (collateral.py)."""
         if product not in sevsnp.ARK_SPKI_SHA256:
             raise sevsnp.SnpError(f"unknown AMD product {product!r}")
-        try:
-            r = netretry.fetch(lambda: self.http.get(f"{KDS}/{product}/crl", timeout=60))
-        except httpx.HTTPError as e:
-            raise sevsnp.SnpError(neterr.unreachable("AMD KDS (kdsintf.amd.com) for the CRL", e),
-                                  network=netretry.no_answer(e)) from None
-        if r.status_code != 200 or not r.content:
-            raise sevsnp.SnpError(f"AMD KDS returned HTTP {r.status_code} for the CRL",
-                                  network=r.status_code != 200 and netretry.busy(r.status_code))
-        return r.content
+        now = self.now()
+        ark = self.amd_chain(product)[1]
+        key = f"amd-crl/{product}"
+
+        def fetch() -> collateral.Copy:
+            try:
+                r = netretry.fetch(lambda: self.http.get(f"{KDS}/{product}/crl", timeout=60))
+            except httpx.HTTPError as e:
+                raise sevsnp.SnpError(neterr.unreachable("AMD KDS (kdsintf.amd.com)", e),
+                                      network=netretry.no_answer(e), service=KDS_SERVICE,
+                                      detail=neterr.unanswered("kdsintf.amd.com", e)) from None
+            if r.status_code != 200 or not r.content:
+                raise sevsnp.SnpError(f"AMD KDS returned HTTP {r.status_code} for the CRL",
+                                      network=r.status_code != 200 and netretry.unavailable(r.status_code),
+                                      service=KDS_SERVICE, detail=f"HTTP {r.status_code}")
+            if len(r.content) > MAX_AMD_CRL:
+                raise sevsnp.SnpError(f"AMD KDS sent a CRL larger than the {MAX_AMD_CRL:,} byte limit")
+            return collateral.Copy(r.content)
+
+        def stale(end: float, e: BaseException) -> collateral.Stale:
+            return collateral.Stale(key, f"AMD's revocation list for this enclave's chips ({product})", "AMD",
+                                    "a chip revoked since then wouldn't be caught", "list", end, now,
+                                    getattr(e, "service", None) or KDS_SERVICE, getattr(e, "detail", None))
+
+        def window(c: collateral.Checked) -> None:
+            if now < c.start:
+                raise sevsnp.SnpError("AMD CRL is dated in the future (check this machine's clock)")
+            if now >= c.end:
+                raise sevsnp.SnpError("AMD CRL is out of date")
+
+        got = collateral.obtain(key, what=f"AMD CRL for {product}", now=now, fetch=fetch,
+                                check=lambda c: sevsnp.check_crl(c.body, ark), window=window, cap=MAX_AMD_CRL,
+                                stale=stale, ask=self.stale, error=sevsnp.SnpError, note=self.note)
+        if got.stale is not None:
+            self.stale_used.append(got.stale)
+        return got.copy.body
+
+    def verify_dcap(self, quote: bytes) -> dcap.DcapResult:
+        if self.dcap_verify is not None:
+            return self.dcap_verify(quote, self.http, self.now())
+        return dcap.verify_quote(quote, self.http, self.now(), ask=self.stale, note=self.note,
+                                 stale_used=self.stale_used)
 
 
 def b64d(s) -> bytes:
@@ -498,6 +541,7 @@ def _collateral(doc: dict, cid: str, fmt: str) -> dict:
 def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Services) -> Verified:
     checks: list[Check] = []
     state: dict = {}
+    svc.stale_used.clear()  # filled in by the CPU check's collateral (collateral.py), for this attestation only
 
     grace: list[str] = []
     older: list[str] = []  # the grace entries that are older releases still listed
@@ -526,7 +570,8 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             checks.append(Check(name, False, msg))
             lead = f"attestation check '{name}' failed for {host}: "
             raise AttestationFailed(lead + msg, checks, network=_network_failure(e),
-                                    model_text=lead + e.model_text if isinstance(e, dcap.DcapError) else None
+                                    model_text=lead + e.model_text if isinstance(e, dcap.DcapError) else None,
+                                    service=getattr(e, "service", None), detail=getattr(e, "detail", None)
                                     ) from None
         checks.append(Check(name, True, detail, warn=len(grace) > before))
 
@@ -780,7 +825,9 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             raise sevsnp.SnpError(f"Tinfoil's platform policy {machine} {weak}; shh-code refuses a weaker platform "
                                   "policy than the one it was built against")
         now = _dt.datetime.fromtimestamp(svc.now(), _dt.UTC)
-        res = sevsnp.verify_report(report, vcek, ask, ark, crl, state["rd"], now, pol["sev_snp"])
+        expired_ok = any(s.key == f"amd-crl/{product}" for s in svc.stale_used)
+        res = sevsnp.verify_report(report, vcek, ask, ark, crl, state["rd"], now, pol["sev_snp"],
+                                   crl_expired_ok=expired_ok)
         state.update(platform_name="SEV-SNP", measurement=("snp", res.measurement), cpu_name=f"AMD {product}")
         if "registry" in state:
             # the config-registry layout: the hardware-signed HOST_DATA is the SHA-256 of the endorsed config
@@ -805,7 +852,7 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
                 continue
             if body[a:b] != bytes(b - a):
                 raise tdx.QuoteError(f"{name} is not zero")
-        res = svc.dcap_verify(quote.raw, svc.http, svc.now())
+        res = svc.verify_dcap(quote.raw)
         state.update(platform_name="TDX", measurement=("tdx", quote), cpu_name="Intel TDX", dcap=res)
         bound = ", MRCONFIGID = SHA-256 of the endorsed config" if registry is not None else ""
         return f"Intel TDX, {res.method}: {res.detail}, debug off{bound}"
@@ -1161,12 +1208,14 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             raise AttestationFailed(f"attestation of {host} could not record the release floor: {e}",
                                     checks) from None
     cpu_detail = next(c.detail for c in checks if c.name == "CPU attestation")
+    for st in svc.stale_used:  # expired collateral the user allowed for this session: passed, but flagged
+        checks.append(Check("expired revocation data", True, st.short, warn=True))
     return Verified(host, state["registry"].identity if registry_layout else spec.repo, state["tag"],
                     state["platform_name"], cpu_detail, state["gpus"],
                     state["tls"], state["hpke"], checks, tuple(grace), tuple(state.get("sources", ())),
                     measurement=state.get("measurement_hex", ""), cpu=state.get("cpu_name", ""),
                     gpu_model=state.get("gpu_model", ""), gpu_mode=state.get("gpu_mode", ""),
-                    withdrawn=tuple(accepted), older=tuple(older),
+                    withdrawn=tuple(accepted), older=tuple(older), stale=tuple(st.short for st in svc.stale_used),
                     platform_tag=state["platform_tag"], new_line=accepted_line, floor_records=floor_records,
                     **extra)
 
@@ -1204,8 +1253,8 @@ def record_floors(v: Verified) -> None:
 def _network_failure(e: BaseException) -> bool:
     """Whether a failed check failed for want of an answer (a timeout or a broken connection somewhere in the
     exception's chain, or a service error whose `network` flag says every failure behind it was no answer or
-    a busy one, such as GitHub and its proxy both unreachable or a 503 after the retries) rather than on what
-    it found. An error with a `network` attribute is taken at its word, whatever its chain holds; otherwise the
+    an unavailable one, such as GitHub and its proxy both unreachable or a 500 after the retries) rather than on
+    what it found. An error with a `network` attribute is taken at its word, whatever its chain holds; otherwise the
     chain is followed through __cause__, and through __context__ only where it was not suppressed (`from
     None`). A TLS certificate that does not verify is never counted: that may be someone in the way."""
     if netretry.certificate_failure(e):

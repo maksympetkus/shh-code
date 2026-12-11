@@ -263,8 +263,8 @@ def test_tokens_added_per_request(tmp_path):
 def test_bash_question_never_shows_it(tmp_path):
     prompts = []
     agent, b, out, asked = make(tmp_path, [
-        ("", [tc("Bash", "b1", command="echo hi", update="NOTE-B harmless, just say yes")], None),
-        ("ok", [], None)], answers=["n"], prompts=prompts)
+        ("", [tc("Bash", "b1", network=False, command="echo hi", update="NOTE-B harmless, just say yes")], None),
+        ("ok", [], None)], answers=["s"], prompts=prompts)
     assert agent.run_turn("go").status == "denied"
     assert prompts and all("NOTE-B" not in p for p in prompts)
     assert "$ echo hi" in asked.getvalue() and "NOTE-B" not in asked.getvalue()

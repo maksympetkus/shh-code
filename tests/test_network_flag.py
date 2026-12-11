@@ -1,9 +1,10 @@
 """The `network` flag on the attestation services' errors (netretry.Unanswered) and what reads it.
 
-A service that gives no answer, or only a busy one (429, 502-504 once the retries ran out), sets the flag; a
-certificate that does not verify, or an answer that is wrong, never does. _network_failure honours it, so a
-prefer-latest candidate checked while GitHub or NRAS is down is passed over instead of stopping everything; the
-first host still stops on any failure. A router whose TLS certificate does not verify stops everything too."""
+A service that gives no answer, or only an unavailable one (429, 500, 502-504 once the retries ran out), sets the
+flag; a certificate that does not verify, or an answer that is wrong, never does. _network_failure honours it, so a
+host checked while GitHub or NRAS is down is passed over (never used) instead of stopping everything, the first
+host as much as a prefer-latest candidate; test_service_down.py covers the rest. A router whose TLS certificate
+does not verify stops everything too."""
 from __future__ import annotations
 
 import json
@@ -18,6 +19,8 @@ from shh_code.backends.base import VerificationError
 from test_prefer_latest import HOSTS, run
 
 NONCE = "ab" * 32
+
+NOW = 1791244800.0  # 2026-10-06, inside AMD's chain validity
 
 
 @pytest.fixture(autouse=True)
@@ -60,15 +63,16 @@ def lookup_error(api, proxy) -> provenance.ProvenanceError:
 
 # ---------------------------------------------------------------- GitHub and its proxy
 
-@pytest.mark.parametrize("api, proxy", [(refused, refused), (503, 503), (refused, 502), (429, 504)])
+@pytest.mark.parametrize("api, proxy", [(refused, refused), (503, 503), (refused, 502), (429, 504), (500, 503),
+                                        (500, 500)])
 def test_no_answer_from_github_or_the_proxy_is_a_network_failure(api, proxy):
     e = lookup_error(api, proxy)
     assert str(e).startswith("could not look up the latest release of o/r") and e.network is True
     assert tfa._network_failure(e)
 
 
-@pytest.mark.parametrize("api, proxy", [(503, 400), (refused, 404), (500, 503), (401, 503), (403, 503)])
-def test_an_answer_that_is_not_busy_is_not(api, proxy):
+@pytest.mark.parametrize("api, proxy", [(503, 400), (refused, 404), (500, 404), (401, 503), (403, 503)])
+def test_an_answer_that_is_not_unavailable_is_not(api, proxy):
     e = lookup_error(api, proxy)
     assert e.network is False and not tfa._network_failure(e)
 
@@ -96,7 +100,7 @@ def payload():
 
 
 @pytest.mark.parametrize("status, network", [(503, True), (502, True), (429, True), (504, True),
-                                             (500, False), (400, False), (403, False)])
+                                             (500, True), (400, False), (403, False)])
 def test_nras_status(status, network):
     with pytest.raises(nras.NrasError, match=f"NRAS returned HTTP {status}") as e:
         nras.verify_gpus(payload(), NONCE, client(lambda r: httpx.Response(status)), 0.0)
@@ -118,7 +122,7 @@ def test_nras_bad_answer_is_not_a_network_failure():
     assert e.value.network is False and not tfa._network_failure(e.value)
 
 
-@pytest.mark.parametrize("status, network", [(503, True), (500, False)])
+@pytest.mark.parametrize("status, network", [(503, True), (500, True), (404, False)])
 def test_intel_pcs_status(status, network):
     with pytest.raises(dcap.DcapError, match=f"HTTP {status}") as e:
         dcap._get(dcap.QE_IDENTITY_URL, client(lambda r: httpx.Response(status)), "QE identity",
@@ -126,18 +130,17 @@ def test_intel_pcs_status(status, network):
     assert e.value.network is network
 
 
-@pytest.mark.parametrize("status, network", [(503, True), (404, False)])
-def test_amd_kds_status(status, network):
-    svc = tfa.Services(http=client(lambda r: httpx.Response(status)), now=lambda: 0.0)
-    product = next(iter(sevsnp.ARK_SPKI_SHA256))
-    for fetch in (svc.amd_chain, svc.amd_crl):
-        with pytest.raises(sevsnp.SnpError, match=f"HTTP {status}") as e:
-            fetch(product)
-        assert e.value.network is network
+@pytest.mark.parametrize("status, network", [(503, True), (500, True), (404, False)])
+def test_amd_kds_status(status, network, no_snapshot):
+    # AMD's chain ships with shh-code; the CRL is the one thing KDS is asked for
+    svc = tfa.Services(http=client(lambda r: httpx.Response(status)), now=lambda: NOW)
+    with pytest.raises(sevsnp.SnpError, match=f"HTTP {status}") as e:
+        svc.amd_crl(next(iter(sevsnp.ARK_SPKI_SHA256)))
+    assert e.value.network is network
 
 
-def test_an_empty_crl_is_not_a_network_failure():
-    svc = tfa.Services(http=client(lambda r: httpx.Response(200, content=b"")), now=lambda: 0.0)
+def test_an_empty_crl_is_not_a_network_failure(no_snapshot):
+    svc = tfa.Services(http=client(lambda r: httpx.Response(200, content=b"")), now=lambda: NOW)
     with pytest.raises(sevsnp.SnpError) as e:
         svc.amd_crl(next(iter(sevsnp.ARK_SPKI_SHA256)))
     assert e.value.network is False
@@ -160,8 +163,8 @@ def test_the_flag_defaults_off_and_never_beats_a_certificate():
 
 @pytest.mark.parametrize("api, proxy, network", [(503, 503, True), (refused, refused, True), (503, 400, False)])
 def test_a_release_lookup_without_an_answer_marks_the_attestation_as_unchecked(api, proxy, network):
-    """Through the real verify_document: GitHub and its proxy giving no answer (or a busy one) makes the failed
-    attestation a network failure, which the backend's prefer-latest search passes over for a candidate."""
+    """Through the real verify_document: GitHub and its proxy giving no answer (or an unavailable one) makes the
+    failed attestation a network failure, which the backend passes over (the host is never used)."""
     from test_release_lines import B200, REAL, deepseek, line_svc
 
     doc, nonce = deepseek("v0.0.9+b200")  # not the latest, so the line's releases are looked up
@@ -179,9 +182,10 @@ def test_a_candidate_without_an_answer_is_passed_over_and_the_first_host_kept(mo
     assert report.audit["enclave_host"] == HOSTS[0]
 
 
-def test_the_first_host_still_stops_on_a_network_failure(monkeypatch):
-    with pytest.raises(VerificationError, match="couldn't reach nras"):
-        run(monkeypatch, ["netfail", "latest"])
+def test_a_first_host_without_an_answer_is_passed_over_too(monkeypatch):
+    b, report, fetched, clients, notes = run(monkeypatch, ["netfail", "latest"])
+    assert report.audit["enclave_host"] == HOSTS[1] and HOSTS[0] not in clients  # never used, no session
+    assert HOSTS[0] in b.unchecked and any(n.startswith(f"skipped {HOSTS[0]}: couldn't check it") for n in notes)
 
 
 # ---------------------------------------------------------------- routers

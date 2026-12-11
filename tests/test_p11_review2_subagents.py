@@ -22,7 +22,7 @@ def denial_with_running_sibling(tmp_path, **kw):
                      tc("Agent", "a2", description="two", prompt="job two")])],
         "job one": [deny_once_sibling_runs],
         "job two": [("", [tc("Bash", "b1", command="touch started; sleep 30; touch finished")]), ("never", [])],
-    }, answers=lambda q: "n" if "Write" in q else "y", **kw)
+    }, answers=lambda q: "s" if "Write" in q else "y", **kw)
 
 
 def test_the_wait_for_approved_commands_is_bounded(tmp_path, monkeypatch):

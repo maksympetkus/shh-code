@@ -68,6 +68,8 @@ def history_results(agent):
 
 
 def bash(cid, command, **kw):
+    """A Bash call as the model sends it, with its network decision (false unless given)."""
+    kw.setdefault("network", False)
     return tc("Bash", cid, command=command, **kw)
 
 
@@ -146,7 +148,7 @@ def test_unsandboxed_asks_explicitly_once_per_call(proj):
     assert len(prompts) == 1
     q = prompts[0]
     assert "$ echo out > outside.txt" in q and "OUTSIDE the sandbox, with your full permissions" in q
-    assert q.rstrip().endswith("Run it unsandboxed? [y]es / [n]o:") and "[a]lways" not in q
+    assert q.rstrip().endswith("Run it unsandboxed? [y]es / [n]o, another way / [s]top:") and "[a]lways" not in q
     assert results(b, "go")[0].startswith("exit code: 0 · UNSANDBOXED: approved by the user")
     assert "running UNSANDBOXED" in out.getvalue()
     assert (proj / "outside.txt").exists()
@@ -324,7 +326,7 @@ def test_live_writes_refused_paths_keys_and_caches(proj, monkeypatch):
         echo "ssh=[$(cat {home}/.ssh/id_ed25519 2>/dev/null)]"
         echo "keys=[$(cat * sub/* 2>/dev/null | grep sk- )]"
         echo cache=$XDG_CACHE_HOME; mkdir -p "$XDG_CACHE_HOME/pip" && echo cachewrite=ok
-        echo "fds=$(ls /proc/self/fd | tr '\\n' ' ')"
+        R=/pr; echo "fds=$(ls ${{R}}oc/self/fd | tr '\\n' ' ')"
         """, home=home)
     assert ok, text
     assert text.startswith("exit code: 0 · sandboxed · no network")

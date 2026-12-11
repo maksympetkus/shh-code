@@ -135,7 +135,7 @@ def test_three_calls_with_a_denial(files, native, utf8):
     agent, b, out, prompts = drawn(files, {"go": [calls(native, ("Read", "r1", {"path": "a.txt"}),
                                                         ("Write", "w1", {"path": "b.txt", "content": "x\n"}),
                                                         ("Read", "r2", {"path": "c.txt"}))]},
-                                   utf8, native=native, answers=lambda q: "n")
+                                   utf8, native=native, answers=lambda q: "s")
     assert agent.run_turn("go").status == "denied"
     box = box_of(out, utf8)
     assert box[0] == g.start + "3 calls"  # the Write between the Reads: nothing runs in parallel
@@ -385,7 +385,7 @@ def test_sessions_show_draws_the_same_box(files, native, utf8):
     agent, b, out, _ = make(files, {"go": [calls(native, ("Read", "r1", {"path": "a.txt"}),
                                                  ("Write", "w1", {"path": "b.txt", "content": "x\n"}),
                                                  ("Read", "r2", {"path": "c.txt"}))]},
-                            native=native, answers=lambda q: "n")
+                            native=native, answers=lambda q: "s")
     agent.run_turn("go")
     lines = shown(agent, utf8)
     start = lines.index(g.start + "3 calls")

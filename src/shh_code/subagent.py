@@ -27,9 +27,12 @@ row per running sub-agent) and hand permission prompts and notes to the main thr
 them one at a time while it waits for the batch. At most MAX_PARALLEL sub-agents run at once (the pinned
 client's connection limit); the rest queue. Ctrl-C, or a verification failure in one sub-agent, stops
 them all: in-flight responses are cut off at the socket, running commands are killed, and the main
-thread waits a bounded time for the threads to finish. A denied call stops them too, the moment it is
-denied: nothing more is asked, responses are cut off, and commands the user had already approved run to
-the end (as after a denial in the main agent) but their results are not used.
+thread waits a bounded time for the threads to finish. A call denied with "stop" (permissions.USER_STOPPED: the
+[s]top answer, Esc, an empty answer, or no terminal to ask on) stops them too, the moment it is denied: nothing
+more is asked, responses are cut off, and commands the user had already approved run to the end (as after a
+denial in the main agent) but their results are not used. The user's "no, another way" (permissions.USER_DENIED)
+refuses that one call only: the sub-agent is told to go on without it and its siblings never notice. A sub-agent
+that reaches agent.DENIAL_CAP refused calls ends on its own with that reason; the rest of the batch goes on.
 """
 from __future__ import annotations
 
@@ -71,7 +74,7 @@ from .backends.base import (
 from .backends.sampling import EFFORT_NOTES, check_sampling, reasoning_params
 from .banner import check_tone
 from .batchbox import bar, call_marker
-from .permissions import GATED_TOOLS, USER_DENIED, Decision, Permissions
+from .permissions import GATED_TOOLS, USER_DENIED, USER_REFUSALS, Decision, Permissions
 from .status import LABELS, MODEL_PHASES, Row
 from .timing import fmt_secs
 from .tlspin import MAX_CONNECTIONS
@@ -119,8 +122,9 @@ its tool call. {access}
 Do the task with your tools: search with Grep before reading, and read a large file in ranges (offset and \
 limit), not whole. Then end with a concise final report in plain text, without a tool call: what \
 you found or did, with file:line references where they help. Keep the report under about {budget} \
-characters: it is the only thing the parent sees. If the user denies one of your tool calls, you are stopped \
-at once and the parent is told; never work around a denial.
+characters: it is the only thing the parent sees. If the user refuses one of your tool calls, respect it: \
+never retry it or get the same thing another way; finish the task without it, or say in your report what is \
+blocked and why you needed it.
 """
 ACCESS = {
     "explore": "You are read-only: you can read, search, list, diff and query files, run read-only git and use "
@@ -445,9 +449,10 @@ class LabelledPermissions:
     is raised on the main thread (which stops every sub-agent of the batch) and the asking sub-agent sees
     a KeyboardInterrupt too, never a denial.
 
-    A denial stops the batch right there, still on the main thread: `batch` records it and is cancelled
-    before any other question is taken, so a sibling's queued or later gated call is never asked or run
-    (not even one the user allowed "always")."""
+    A denial that stops (anything but the user's "no, another way", USER_DENIED) stops the batch right there,
+    still on the main thread: `batch` records it and is cancelled before any other question is taken, so a
+    sibling's queued or later gated call is never asked or run (not even one the user allowed "always"). After
+    "no, another way" the asking sub-agent alone hears of it (agent.Agent._denied) and the batch goes on."""
 
     def __init__(self, inner: Permissions, label: str, ui, main: MainThread, batch: Batch | None = None) -> None:
         self.inner = inner
@@ -484,9 +489,9 @@ class LabelledPermissions:
             with self.inner.lock, self.ui.status.paused():
                 self.ui.ensure_newline()
                 decision = self.inner.ask_path(tool, verb, real, directory, asker=self.label)
-            if not decision.allowed and self.batch is not None:
+            if _stops(decision) and self.batch is not None:
                 self.batch.denied = self.batch.denied or (
-                    self.label, (tool, cut_value(real), decision.reason == USER_DENIED))
+                    self.label, (tool, cut_value(real), decision.reason in USER_REFUSALS))
                 self.batch.cancel.set()
             return decision
 
@@ -503,10 +508,10 @@ class LabelledPermissions:
             with self.inner.lock, self.ui.status.paused():
                 self.ui.ensure_newline()
                 decision = self.inner.check(tool, f"[{self.label}] {summary}", detail, asker=self.label, **kw)
-            if not decision.allowed and self.batch is not None:
+            if _stops(decision) and self.batch is not None:
                 # the cut, one-line form, as the main agent records its own denials (summary is the full one)
                 self.batch.denied = self.batch.denied or (
-                    self.label, (tool, cut_summary(summary), decision.reason == USER_DENIED))
+                    self.label, (tool, cut_summary(summary), decision.reason in USER_REFUSALS))
                 self.batch.cancel.set()
             return decision
 
@@ -524,9 +529,10 @@ class LabelledPermissions:
                 self.ui.ensure_newline()
                 decision = self.inner.ask(scope, f"[{self.label}] {detail}", question, always_ok=always_ok,
                                           no_terminal=no_terminal)
-            if denial and not decision.allowed and self.batch is not None:
+            if denial and _stops(decision) and self.batch is not None:
                 self.batch.denied = self.batch.denied or (
-                    self.label, (scope, detail.splitlines()[0] if detail else scope, decision.reason == USER_DENIED))
+                    self.label, (scope, detail.splitlines()[0] if detail else scope,
+                                 decision.reason in USER_REFUSALS))
                 self.batch.cancel.set()
             return decision
 
@@ -534,6 +540,11 @@ class LabelledPermissions:
         if decision is None:
             raise KeyboardInterrupt
         return decision
+
+
+def _stops(decision: Decision) -> bool:
+    """Whether a decision stops the batch: every denial except the user's "no, another way"."""
+    return not decision.allowed and decision.reason != USER_DENIED
 
 
 # ---------------------------------------------------------------- the sub-agent and the runner
@@ -580,6 +591,7 @@ class SubAgent(Agent):
         self.web_log = parent.web_log  # and lists their web calls
         self.instructions_log = parent.instructions_log  # and the instruction files they loaded
         self.parent_agent = parent  # a web result here taints the parent's conversation
+        self.refused_calls = parent.refused_calls  # a call refused anywhere in the turn is not asked again here
         self.cancel = cancel
         self.raise_verification = True  # a failed reply ends the parent's whole turn
         self.verified_lines: list[str] = []
@@ -990,6 +1002,18 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
             batch.rate_limited.set()  # run_agents starts fewer sub-agents at once from now on
 
     backend.bind_thread_retry(on_retry)
+    # a release or collateral question met by this sub-agent's (re-)attestation is put on the main thread like its
+    # permission questions; with the batch stopped first it is a no (backends/tinfoil.py WithdrawnPolicy._put)
+    policy = getattr(parent.backend, "withdrawn", None)
+    if policy is not None and hasattr(policy, "bind_thread_hop"):
+        def hop(question):
+            def ask():
+                with parent.ui.status.paused():
+                    parent.ui.ensure_newline()
+                    return question()
+            return main.call(ask, None)
+
+        policy.bind_thread_hop(hop)
     job.started = time.monotonic()
     sub = None
     failure = ""  # the class of the exception that ended it, for the lifecycle log
@@ -1023,7 +1047,7 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
                                  settings=job.settings, batch=batch)
         result = sub.run_turn(job.prompt)
         job.status, job.text = _outcome(result, sub, ui)
-        if result.status == "denied" and sub._denial is not None:
+        if result.status == "denied" and sub._denial is not None and not sub._denial_capped:
             batch.denied = batch.denied or (job.label, sub._denial)
             cancel.set()  # a denial ends the parent's turn: stop the siblings too
     except VerificationError as e:
@@ -1050,6 +1074,8 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
         if not cancel.is_set():
             job.error = e
     finally:
+        if policy is not None and hasattr(policy, "bind_thread_hop"):
+            policy.bind_thread_hop(None)
         backend.bind_thread_status(None)
         backend.bind_thread_note(None)
         backend.bind_thread_attested(None)
@@ -1120,6 +1146,8 @@ def _outcome(result: TurnResult, sub: SubAgent, ui: SubUI) -> tuple[str, str]:
         if from_reasoning:
             return "ok", f"{REASONING_ONLY}\n\n{_scrubbed(report)}"
         return ("cut" if sub.last_reply_cut else "ok"), report
+    if result.status == "denied" and sub._denial_capped:  # this sub-agent alone; its siblings go on
+        return "error", _failed(f"{sub._denial_phrase()}, so it was stopped before it could ask again", sub)
     if result.status == "denied":
         return "denied", f"stopped: {sub._denial_phrase()} ({sub._denial[1] if sub._denial else result.tool})"
     if result.status == "max_iterations":

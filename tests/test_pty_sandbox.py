@@ -2,7 +2,8 @@
 slow offline backend of test_pty_esc.py (screen rebuilt with pyte). Offline.
 
 The question shows the exact command and says it runs with the user's full permissions; it offers only
-[y]es / [n]o; "y" runs it and the result line says UNSANDBOXED; asked again for the next call; "n" denies."""
+[y]es / [n]o, another way / [s]top; "y" runs it and the result line says UNSANDBOXED; asked again for the next
+call; "s" denies and stops the turn."""
 import os
 import sys
 import time
@@ -15,7 +16,7 @@ from test_pty_esc import SCRIPT as ESC_SCRIPT
 SCRIPT = ESC_SCRIPT.replace(
     '''        elif "runbash" in last:''',
     '''        elif "rununsafe" in last:
-            chunks = ['<tool_call>{"name": "Bash", "arguments": {"command": "echo UNSBX-$((6*7))", '
+            chunks = ['<tool_call>{"name": "Bash", "arguments": {"network": false, "command": "echo UNSBX-$((6*7))", '
                       '"sandbox": false}}</tool_call>']
         elif "runbash" in last:''')
 assert SCRIPT.count("rununsafe") == 1
@@ -74,7 +75,7 @@ def asked(s, times=1):
     """The permission question is on screen `times` times and the last one is whole, up to its final ': '. Its
     first words are not enough: keys sent before the rest has arrived can reach the Esc watcher, not the
     question."""
-    shown = s.count("Run it unsandboxed?") == times and s.rstrip().endswith("[y]es / [n]o:")
+    shown = s.count("Run it unsandboxed?") == times and s.rstrip().endswith("[y]es / [n]o, another way / [s]top:")
     if shown:  # a question reads only keys pressed after it was shown (escwatch.PROMPT_GRACE)
         time.sleep(PROMPT_GRACE + 0.1)
     return shown
@@ -86,7 +87,7 @@ def test_unsandboxed_question_yes_then_asked_again_and_no(term):
     screen = term.text()
     assert "$ echo UNSBX-$((6*7))" in screen
     assert "OUTSIDE the sandbox, with your full permissions" in screen
-    assert "Run it unsandboxed? [y]es / [n]o:" in screen and "[a]lways" not in screen
+    assert "Run it unsandboxed? [y]es / [n]o, another way / [s]top:" in screen and "[a]lways" not in screen
     term.send("a\r")  # not an answer here: asked again
     term.pump(lambda s: asked(s, times=2))
     term.send("y\r")
@@ -95,7 +96,7 @@ def test_unsandboxed_question_yes_then_asked_again_and_no(term):
     term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     term.send("rununsafe\r")
     term.pump(lambda s: asked(s, times=3))
-    term.send("n\r")
+    term.send("s\r")  # "stop": the turn ends
     term.pump(lambda s: "denied" in s.lower())
     term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert term.text().count("AFTER-TOOL") == 1

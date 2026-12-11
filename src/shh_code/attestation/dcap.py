@@ -1,12 +1,15 @@
 """DCAP verification of a TDX quote, with collateral straight from Intel.
 
-The collateral (TCB info, QE identity, the PCK and root CA CRLs, and their issuer chains) is fetched fresh for
-every attestation from Intel's Provisioning Certification Service (PCS v4, api.trustedservices.intel.com) and,
-for the root CA CRL, from the location Intel's SGX root certificate names (certificates.trustedservices.intel.com).
-Nothing else is asked: no third party sits in the TDX path, and Intel never sees the quote. The requests carry
-only the platform type (FMSPC), which PCK CA issued the platform's certificate, and the CRL encoding, read from
-the PCK certificate chain inside the quote; the headers are a fixed, generic set (no cookies, keys or session
-data), and the request is built here rather than by the shared client, so none of its defaults are merged in.
+The collateral (TCB info, QE identity, the PCK and root CA CRLs, and their issuer chains) comes from Intel's
+Provisioning Certification Service (PCS v4, api.trustedservices.intel.com) and, for the root CA CRL, from the
+location Intel's SGX root certificate names (certificates.trustedservices.intel.com). Each piece is kept within its
+own signed validity window and fetched again at most once a day while it is inside it (collateral.py), and a
+snapshot of each ships with shh-code (bundled_collateral.py); a saved or bundled copy is checked exactly as a fresh
+one is, on every use. Nothing else is asked: no third party sits in the TDX path, and Intel never sees the quote.
+The requests carry only the platform type (FMSPC), which PCK CA issued the platform's certificate, and the CRL
+encoding, read from the PCK certificate chain inside the quote; the headers are a fixed, generic set (no cookies,
+keys or session data), and the request is built here rather than by the shared client, so none of its defaults
+are merged in.
 
 Every piece is checked here before dcap-qvl sees it, and dcap-qvl then checks it all again:
 - each issuer chain is exactly [signing CA, Intel SGX Root CA], the root byte-equal to ROOT_CA_PEM (the same
@@ -32,20 +35,20 @@ whose issuer chain does not reach the root or whose key did not sign it, but it 
 name, which _chain does. Exactly dcap-qvl DCAP_QVL_VERSION is accepted (_require_dcap_qvl): a git+ install
 ignores lock files, so the version is checked when it runs.
 
-Any anomaly rejects the quote: an unreachable Intel host, a non-200 answer, a redirect (never followed), an
-unexpected content type or content encoding, a body over its size cap, JSON nested too deeply, an issuer chain
-that does not parse or does not end at the pinned root, a missing, malformed, unsigned, revoked or out-of-window
-piece, a TLS certificate that does not verify, or a missing dcap-qvl or one of another version. Requests go only
-to the two Intel hosts, over HTTPS with normal certificate checks and the same proxy settings as the other
-attestation lookups. Nothing is retried anywhere else, and no older copy stands in for a failed fetch: there is
-no copy.
+Any anomaly in an answer rejects the quote: a non-200 answer other than "unavailable" (netretry.unavailable), a
+redirect (never followed), an unexpected content type or content encoding, a body over its size cap, JSON nested too
+deeply, an issuer chain that does not parse or does not end at the pinned root, a missing, malformed, unsigned,
+revoked or out-of-window piece, a TLS certificate that does not verify, or a missing dcap-qvl or one of another
+version. Requests go only to the two Intel hosts, over HTTPS with normal certificate checks and the same proxy
+settings as the other attestation lookups. When Intel does not answer, a saved copy inside its window is used; an
+expired one only at the user's answer for this session (collateral.py), and then dcap-qvl is given the last second
+at which every piece in use was valid, since it checks the windows itself.
 
-No caching: four small requests per TDX attestation, and an attestation happens once per model per session, so
-fresh collateral costs little and leaves nothing on disk (--incognito and --sealed included). Text taken from
-Intel's replies (or from the quote's own certificates) only appears in error messages shown on screen, escaped
-and capped (_shown), and only after the signature that vouches for it has verified. Each DcapError also carries
-`model_text`, the same message without any of that text; that is what a tool result gets (backends.base
-model_text), so none of it reaches the model.
+The saved copies live in ~/.shh/state/collateral.json, except in --incognito and --sealed runs, which keep them in
+memory only (collateral.py). Text taken from Intel's replies (or from the quote's own certificates) only appears
+in error messages shown on screen, escaped and capped (_shown), and only after the signature that vouches for it
+has verified. Each DcapError also carries `model_text`, the same message without any of that text; that is what a
+tool result gets (backends.base model_text), so none of it reaches the model.
 """
 from __future__ import annotations
 
@@ -53,6 +56,7 @@ import importlib.metadata
 import json
 import struct
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -66,7 +70,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from cryptography.x509.oid import NameOID
 
 from .. import jsondepth, neterr
-from . import netretry
+from . import collateral, netretry
 
 PCS_HOST = "api.trustedservices.intel.com"
 ROOT_CRL_HOST = "certificates.trustedservices.intel.com"
@@ -135,8 +139,9 @@ class DcapError(netretry.Unanswered, Exception):
     """str() is for the screen and may quote, escaped and capped, text from Intel's replies or the quote.
     `model_text` is the same failure without any of it, for anything the model reads."""
 
-    def __init__(self, message: str, *, network: bool = False, model_text: str | None = None) -> None:
-        super().__init__(message, network=network)
+    def __init__(self, message: str, *, network: bool = False, model_text: str | None = None,
+                 service: str | None = None, detail: str | None = None) -> None:
+        super().__init__(message, network=network, service=service, detail=detail)
         self.model_text = message if model_text is None else model_text
 
 
@@ -279,6 +284,9 @@ def _get(url: str, http: httpx.Client, what: str, types: frozenset[str], cap: in
     if parts.scheme != "https" or host not in INTEL_HOSTS or parts.port not in (None, 443) or parts.username:
         raise DcapError(f"refusing to fetch {what} from {_shown(host)}: only Intel's hosts are asked, over HTTPS")
     label = f"Intel PCS ({host})" if host == PCS_HOST else f"Intel ({host})"
+    # how the user is told the host is not answering (netretry.Unanswered.service)
+    service = (f"Intel's attestation service ({host})" if host == PCS_HOST
+               else f"Intel's certificate service ({host})")
 
     if any(http.event_hooks.values()):  # nothing sets any today; if something ever does, it does not see these
         raise DcapError("the shared HTTP client has event hooks, and Intel's collateral is never fetched through them")
@@ -293,10 +301,13 @@ def _get(url: str, http: httpx.Client, what: str, types: frozenset[str], cap: in
     try:
         r = netretry.fetch(send)
     except httpx.HTTPError as e:
-        raise DcapError(neterr.unreachable(label, e), network=netretry.no_answer(e)) from None
+        raise DcapError(neterr.unreachable(label, e), network=netretry.no_answer(e), service=service,
+                        detail=neterr.unanswered(host, e)) from None
     try:
         if r.status_code != 200:
-            raise DcapError(f"{label} returned HTTP {r.status_code} for {what}", network=netretry.busy(r.status_code))
+            raise DcapError(f"{label} returned HTTP {r.status_code} for {what}",
+                            network=netretry.unavailable(r.status_code), service=service,
+                            detail=f"HTTP {r.status_code}")
         ctype = r.headers.get("content-type", "").split(";", 1)[0].strip().lower()
         if ctype not in types:
             raise DcapError(f"{label} sent {what} as {_shown(ctype or 'no content type')}",
@@ -460,9 +471,9 @@ def _window(issued: float, next_update: float, now: float, what: str) -> None:
         raise DcapError(f"the {what} expired")
 
 
-def _crl(reply: _Reply, issuer: x509.Certificate, now: float, what: str) -> x509.CertificateRevocationList:
+def _crl_signed(reply: _Reply, issuer: x509.Certificate, what: str) -> x509.CertificateRevocationList:
     """The CRL, after its signature verified with the issuer's key (checked first: nothing in an unsigned CRL is
-    quoted), its issuer name is the issuer's and it is within thisUpdate..nextUpdate."""
+    quoted) and its issuer name is the issuer's; it has a nextUpdate. Its window is checked by the caller."""
     try:
         crl = x509.load_der_x509_crl(reply.body)
     except ValueError:
@@ -474,7 +485,6 @@ def _crl(reply: _Reply, issuer: x509.Certificate, now: float, what: str) -> x509
         raise DcapError(f"the {what} names another issuer than the certificate whose key signed it")
     if crl.next_update_utc is None:
         raise DcapError(f"the {what} has no nextUpdate")
-    _window(crl.last_update_utc.timestamp(), crl.next_update_utc.timestamp(), now, what)
     return crl
 
 
@@ -483,18 +493,37 @@ def _revoked(crl: x509.CertificateRevocationList, cert: x509.Certificate, what: 
         raise DcapError(f"{what} is revoked (its serial number is on Intel's {crl_name})")
 
 
-def fetch_collateral(quote: bytes, http: httpx.Client, now: float) -> dict[str, str]:
-    """The QuoteCollateralV3 fields for this quote, fetched from Intel and checked (see the module docstring)."""
-    fmspc, ca = pck_platform(quote)
-    pck_ca = next(name for name, kind in PCK_ISSUERS.items() if kind == ca)
-    tcb_r = _get(TCB_URL.format(fmspc=fmspc), http, "TCB info", JSON_TYPES, MAX_JSON)
-    qe_r = _get(QE_IDENTITY_URL, http, "QE identity", JSON_TYPES, MAX_JSON)
-    crl_r = _get(PCK_CRL_URL.format(ca=ca), http, f"PCK CRL ({ca} CA)", CRL_TYPES, MAX_CRL)
-    root_r = _get(ROOT_CA_CRL_URL, http, "root CA CRL", ROOT_CRL_TYPES, MAX_CRL)
+# ---------------------------------------------------------------- the pieces, checked (collateral.py keeps them)
 
-    tcb_raw, tcb_sig, tcb = _signed_json(tcb_r, "tcbInfo", "TCB info")
-    tcb_chain = _chain(tcb_r, "TCB-Info-Issuer-Chain", "TCB info", now, TCB_SIGNER)
-    _verify_sig(tcb_chain[0], tcb_raw.encode(), tcb_sig, "TCB info")
+TCB_CHAIN, QE_CHAIN = "TCB-Info-Issuer-Chain", "SGX-Enclave-Identity-Issuer-Chain"
+PCK_CHAIN = "SGX-PCK-CRL-Issuer-Chain"
+QE_KEY, ROOT_CRL_KEY = "intel-qe-identity", "intel-root-crl"
+
+
+def tcb_key(fmspc: str) -> str:
+    return f"intel-tcb/{fmspc}"
+
+
+def pck_crl_key(ca: str) -> str:
+    return f"intel-pck-crl/{ca}"
+
+
+def cap_of(key: str) -> int:
+    """The largest body kept for a piece: the fetch cap of its kind."""
+    return MAX_JSON if key.startswith("intel-tcb/") or key == QE_KEY else MAX_CRL
+
+
+def _reply_of(copy: collateral.Copy, header: str) -> _Reply:
+    return _Reply(copy.body, httpx.Headers({header: copy.chain} if copy.chain else {}))
+
+
+def check_tcb(copy: collateral.Copy, fmspc: str, now: float) -> collateral.Checked:
+    """TDX TCB info version 3 for `fmspc`, signed by Intel's TCB signing key under the pinned root; every check
+    but its issueDate..nextUpdate window. value: (signed text, signature, issuer chain)."""
+    reply = _reply_of(copy, TCB_CHAIN)
+    raw, sig, tcb = _signed_json(reply, "tcbInfo", "TCB info")
+    chain = _chain(reply, TCB_CHAIN, "TCB info", now, TCB_SIGNER)
+    _verify_sig(chain[0], raw.encode(), sig, "TCB info")
     if tcb.get("id") != "TDX" or tcb.get("version") != TDX_TCB_INFO_VERSION:
         raise DcapError(f"Intel PCS sent TCB info {_shown(tcb.get('id'))} version {_shown(tcb.get('version'))}, "
                         f"not TDX version {TDX_TCB_INFO_VERSION}",
@@ -502,25 +531,127 @@ def fetch_collateral(quote: bytes, http: httpx.Client, now: float) -> dict[str, 
     if str(tcb.get("fmspc", "")).lower() != fmspc:
         raise DcapError(f"Intel PCS sent TCB info for FMSPC {_shown(tcb.get('fmspc'))}, but the quote is from {fmspc}",
                         model_text=f"Intel PCS sent TCB info for another FMSPC than the quote's ({fmspc})")
-    _window(_when(tcb.get("issueDate"), "TCB info"), _when(tcb.get("nextUpdate"), "TCB info"), now, "TCB info")
-    _evaluation(tcb, "TCB info")
+    return collateral.Checked(_when(tcb.get("issueDate"), "TCB info"), _when(tcb.get("nextUpdate"), "TCB info"),
+                              _evaluation(tcb, "TCB info"), (raw, sig, chain))
 
-    qe_raw, qe_sig, qe = _signed_json(qe_r, "enclaveIdentity", "QE identity")
-    qe_chain = _chain(qe_r, "SGX-Enclave-Identity-Issuer-Chain", "QE identity", now, TCB_SIGNER)
-    _verify_sig(qe_chain[0], qe_raw.encode(), qe_sig, "QE identity")
+
+def check_qe(copy: collateral.Copy, now: float) -> collateral.Checked:
+    """The TD QE identity, version 2, signed like the TCB info; every check but its window."""
+    reply = _reply_of(copy, QE_CHAIN)
+    raw, sig, qe = _signed_json(reply, "enclaveIdentity", "QE identity")
+    chain = _chain(reply, QE_CHAIN, "QE identity", now, TCB_SIGNER)
+    _verify_sig(chain[0], raw.encode(), sig, "QE identity")
     if qe.get("id") != "TD_QE" or qe.get("version") != TD_QE_IDENTITY_VERSION:
         raise DcapError(f"Intel PCS sent the QE identity {_shown(qe.get('id'))} version {_shown(qe.get('version'))}, "
                         f"not TD_QE version {TD_QE_IDENTITY_VERSION}",
                         model_text=f"Intel PCS sent a QE identity that is not TD_QE version {TD_QE_IDENTITY_VERSION}")
-    _window(_when(qe.get("issueDate"), "QE identity"), _when(qe.get("nextUpdate"), "QE identity"), now,
-            "QE identity")
-    _evaluation(qe, "QE identity")
+    return collateral.Checked(_when(qe.get("issueDate"), "QE identity"), _when(qe.get("nextUpdate"), "QE identity"),
+                              _evaluation(qe, "QE identity"), (raw, sig, chain))
 
-    crl_chain = _chain(crl_r, "SGX-PCK-CRL-Issuer-Chain", f"PCK CRL ({ca} CA)", now, pck_ca)
-    pck_crl = _crl(crl_r, crl_chain[0], now, f"PCK CRL ({ca} CA)")
-    root_crl = _crl(root_r, ROOT_CA, now, "root CA CRL")
 
-    # revocation, checked here too rather than left to dcap-qvl alone
+def check_pck_crl(copy: collateral.Copy, ca: str, now: float) -> collateral.Checked:
+    """The PCK CRL of the `ca` ("platform"/"processor") PCK CA, signed by it under the pinned root; every check but
+    its window. value: (the CRL, its issuer chain)."""
+    pck_ca = next(name for name, kind in PCK_ISSUERS.items() if kind == ca)
+    what = f"PCK CRL ({ca} CA)"
+    reply = _reply_of(copy, PCK_CHAIN)
+    chain = _chain(reply, PCK_CHAIN, what, now, pck_ca)
+    crl = _crl_signed(reply, chain[0], what)
+    return collateral.Checked(crl.last_update_utc.timestamp(), _next_update(crl), value=(crl, chain))
+
+
+def check_root_crl(copy: collateral.Copy) -> collateral.Checked:
+    """The SGX root CA CRL, signed by the pinned root; every check but its window."""
+    crl = _crl_signed(_Reply(copy.body, httpx.Headers()), ROOT_CA, "root CA CRL")
+    return collateral.Checked(crl.last_update_utc.timestamp(), _next_update(crl), value=crl)
+
+
+def _next_update(crl: x509.CertificateRevocationList) -> float:
+    end = crl.next_update_utc
+    if end is None:  # _crl_signed refuses one without it
+        raise DcapError("a CRL has no nextUpdate")
+    return end.timestamp()
+
+
+def check_copy(key: str, copy: collateral.Copy, now: float) -> collateral.Checked:
+    """check_* for a piece named by its key (the bundled snapshot's tests and scripts/update_collateral_snapshot.py)."""
+    if key.startswith("intel-tcb/"):
+        return check_tcb(copy, key.split("/", 1)[1], now)
+    if key == QE_KEY:
+        return check_qe(copy, now)
+    if key.startswith("intel-pck-crl/"):
+        return check_pck_crl(copy, key.split("/", 1)[1], now)
+    if key == ROOT_CRL_KEY:
+        return check_root_crl(copy)
+    raise DcapError(f"no such piece of Intel collateral: {_shown(key)}")
+
+
+# what the user is told about each piece when it has expired and Intel is not answering (collateral.Stale)
+def _stale_words(key: str) -> tuple[str, str, str]:
+    if key.startswith("intel-tcb/"):
+        return (f"Intel's TCB info for this enclave's platform (FMSPC {key.split('/', 1)[1]})",
+                "a security update Intel has required since then wouldn't be enforced", "copy")
+    if key == QE_KEY:
+        return ("Intel's identity of its TDX quoting enclave",
+                "a quoting enclave Intel has retired since then wouldn't be refused", "copy")
+    if key.startswith("intel-pck-crl/"):
+        return (f"Intel's revocation list for machine certificates ({key.split('/', 1)[1]} CA)",
+                "a machine whose certificate Intel revoked since then wouldn't be caught", "list")
+    return ("Intel's revocation list for its signing certificates",
+            "a signing certificate Intel revoked since then wouldn't be caught", "list")
+
+
+def _service(host: str) -> str:
+    return (f"Intel's attestation service ({host})" if host == PCS_HOST
+            else f"Intel's certificate service ({host})")
+
+
+@dataclass
+class _Pieces:
+    fields: dict[str, str]  # QuoteCollateralV3
+    evaluate_at: float  # the time dcap-qvl checks the windows at: now, or within an expired piece the user allowed
+    stale: list[collateral.Stale]
+
+
+def _gather(quote: bytes, http: httpx.Client, now: float, ask: Callable[[collateral.Stale], bool] | None,
+            note: Callable[[str], None] | None) -> _Pieces:
+    fmspc, ca = pck_platform(quote)
+    pck_ca = next(name for name, kind in PCK_ISSUERS.items() if kind == ca)
+
+    def piece(key: str, url: str, what: str, types: frozenset[str], header: str | None,
+              check: Callable[[collateral.Copy], collateral.Checked]) -> collateral.Got:
+        host = urllib.parse.urlsplit(url).hostname or ""
+
+        def fetch() -> collateral.Copy:
+            r = _get(url, http, what, types, cap_of(key))
+            return collateral.Copy(r.body, r.headers.get(header, "") if header else "")
+
+        def stale(end: float, e: BaseException) -> collateral.Stale:
+            lead, risk, noun = _stale_words(key)
+            return collateral.Stale(key, lead, "Intel", risk, noun, end, now,
+                                    getattr(e, "service", None) or _service(host), getattr(e, "detail", None))
+
+        return collateral.obtain(key, what=what, now=now, fetch=fetch, check=check,
+                                 window=lambda c: _window(c.start, c.end, now, what), cap=cap_of(key), stale=stale,
+                                 ask=ask, error=DcapError, note=note)
+
+    tcb = piece(tcb_key(fmspc), TCB_URL.format(fmspc=fmspc), "TCB info", JSON_TYPES, TCB_CHAIN,
+                lambda c: check_tcb(c, fmspc, now))
+    qe = piece(QE_KEY, QE_IDENTITY_URL, "QE identity", JSON_TYPES, QE_CHAIN, lambda c: check_qe(c, now))
+    pck = piece(pck_crl_key(ca), PCK_CRL_URL.format(ca=ca), f"PCK CRL ({ca} CA)", CRL_TYPES, PCK_CHAIN,
+                lambda c: check_pck_crl(c, ca, now))
+    root = piece(ROOT_CRL_KEY, ROOT_CA_CRL_URL, "root CA CRL", ROOT_CRL_TYPES, None, check_root_crl)
+    got = ((tcb, "TCB info"), (qe, "QE identity"), (pck, f"PCK CRL ({ca} CA)"), (root, "root CA CRL"))
+    # every piece in use is inside its window, unless it is an expired one the user allowed for this session
+    for g, what in got:
+        if g.stale is None:
+            _window(g.checked.start, g.checked.end, now, what)
+    tcb_raw, tcb_sig, tcb_chain = tcb.checked.value
+    qe_raw, qe_sig, qe_chain = qe.checked.value
+    pck_crl, crl_chain = pck.checked.value
+    root_crl = root.checked.value
+
+    # revocation, checked here too rather than left to dcap-qvl alone, and whatever the list's age
     quote_chain = quote_pck_chain(quote)
     _revoked(pck_crl, quote_chain[0], "the quote's PCK certificate", f"PCK CRL ({ca} CA)")
     _revoked(root_crl, crl_chain[0], f"the {pck_ca} certificate", "root CA CRL")
@@ -528,17 +659,36 @@ def fetch_collateral(quote: bytes, http: httpx.Client, now: float) -> dict[str, 
         _revoked(root_crl, quote_chain[1], "the PCK CA certificate in the quote", "root CA CRL")
     _revoked(root_crl, tcb_chain[0], "the TCB signing certificate of the TCB info", "root CA CRL")
     _revoked(root_crl, qe_chain[0], "the TCB signing certificate of the QE identity", "root CA CRL")
-    return {
+
+    stale = [g.stale for g, _ in got if g.stale is not None]
+    evaluate_at = now
+    if stale:
+        # dcap-qvl refuses any piece outside its window at the time it is given, so it is given the last second
+        # every piece in use is valid at; with an allowed expired piece that is just before it expired
+        evaluate_at = min(g.checked.end for g, _ in got) - 1
+        if evaluate_at < max(g.checked.start for g, _ in got):
+            first = stale[0]
+            raise DcapError("Intel's saved collateral has expired and its pieces no longer share a time when all "
+                            "are valid", network=True, service=first.service, detail=first.detail)
+    return _Pieces({
         "pck_crl_issuer_chain": _pem_chain(crl_chain),
-        "root_ca_crl": root_r.body.hex(),
-        "pck_crl": crl_r.body.hex(),
+        "root_ca_crl": root.copy.body.hex(),
+        "pck_crl": pck.copy.body.hex(),
         "tcb_info_issuer_chain": _pem_chain(tcb_chain),
         "tcb_info": tcb_raw,
         "tcb_info_signature": tcb_sig,
         "qe_identity_issuer_chain": _pem_chain(qe_chain),
         "qe_identity": qe_raw,
         "qe_identity_signature": qe_sig,
-    }
+    }, evaluate_at, stale)
+
+
+def fetch_collateral(quote: bytes, http: httpx.Client, now: float, *,
+                     ask: Callable[[collateral.Stale], bool] | None = None,
+                     note: Callable[[str], None] | None = None) -> dict[str, str]:
+    """The QuoteCollateralV3 fields for this quote, from Intel or a saved copy, and checked (see the module
+    docstring)."""
+    return _gather(quote, http, now, ask, note).fields
 
 
 # ---------------------------------------------------------------- local verification
@@ -595,8 +745,15 @@ def _require_dcap_qvl() -> None:
                         "a remote verdict")
 
 
-def verify_quote(quote: bytes, http: httpx.Client, now: float) -> DcapResult:
-    """Verify a TDX quote locally with dcap-qvl against collateral fetched from Intel just now. A missing
-    dcap-qvl, or one of another version, is a hard failure: there is no remote verdict to fall back on."""
+def verify_quote(quote: bytes, http: httpx.Client, now: float, *,
+                 ask: Callable[[collateral.Stale], bool] | None = None, note: Callable[[str], None] | None = None,
+                 stale_used: list[collateral.Stale] | None = None) -> DcapResult:
+    """Verify a TDX quote locally with dcap-qvl against Intel's collateral (collateral.py: a copy inside its window,
+    or fetched just now). A missing dcap-qvl, or one of another version, is a hard failure: there is no remote
+    verdict to fall back on. `ask`: asked about an expired piece while Intel is not answering; `stale_used` is
+    told each one the user allowed."""
     _require_dcap_qvl()
-    return _local(quote, fetch_collateral(quote, http, now), int(now))
+    pieces = _gather(quote, http, now, ask, note)
+    if stale_used is not None:
+        stale_used.extend(pieces.stale)
+    return _local(quote, pieces.fields, int(pieces.evaluate_at))

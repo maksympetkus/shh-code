@@ -310,8 +310,8 @@ def test_permission_prompts_serialize_and_are_labelled(tmp_path):
     agent, b, _, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")]), ("ok", [])],
-        "job one": [("", [tc("Bash", "b1", command="echo one")]), ("ran one", [])],
-        "job two": [("", [tc("Bash", "b2", command="echo two")]), ("ran two", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="echo one")]), ("ran one", [])],
+        "job two": [("", [tc("Bash", "b2", network=False, command="echo two")]), ("ran two", [])],
     }, answers=answer)
     assert agent.run_turn("go").status == "done"
     assert max(overlaps) == 1 and len(prompts) == 2
@@ -323,8 +323,8 @@ def test_permission_prompts_serialize_and_are_labelled(tmp_path):
 def test_always_grant_is_shared_with_the_parent(tmp_path):
     agent, b, _, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")]),
-               ("", [tc("Bash", "p1", command="echo parent")]), ("ok", [])],
-        "job one": [("", [tc("Bash", "b1", command="echo one")]), ("ran", [])],
+               ("", [tc("Bash", "p1", network=False, command="echo parent")]), ("ok", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="echo one")]), ("ran", [])],
     }, answers=lambda q: "a")
     assert agent.run_turn("go").status == "done"
     assert len(prompts) == 1 and "  $ echo one\nAllow [general#1] Bash?" in prompts[0]
@@ -479,7 +479,7 @@ def test_forged_reply_stops_a_sibling_mid_command(tmp_path):
         "go": [("", [tc("Agent", "a1", description="bad", prompt="bad one"),
                      tc("Agent", "a2", description="slow", prompt="slow one")])],
         "bad one": [late_failure],
-        "slow one": [("", [tc("Bash", "b1", command="sleep 30; touch done.txt")]), ("finished", [])],
+        "slow one": [("", [tc("Bash", "b1", network=False, command="sleep 30; touch done.txt")]), ("finished", [])],
     })
     started = time.monotonic()
     assert agent.run_turn("go").status == "verification_failed"
@@ -495,7 +495,7 @@ def test_ctrl_c_at_a_sub_agent_prompt_cancels_the_batch(tmp_path):
 
     agent, b, out, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")])],
-        "job one": [("", [tc("Bash", "b1", command="touch ran.txt")]), ("ran", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="touch ran.txt")]), ("ran", [])],
     }, answers=answer)
     assert agent.run_turn("go").status == "cancelled"
     assert len(prompts) == 1 and not (tmp_path / "ran.txt").exists()

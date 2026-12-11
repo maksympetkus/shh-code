@@ -95,7 +95,7 @@ def test_prompt_escapes_control_characters_but_keeps_newlines():
     q, shown = fn.asked[0], p.out.getvalue()  # the detail is written before the one-line question
     for text in (q, shown):
         assert "\x1b" not in text and "\r" not in text and "\x9b" not in text
-    assert q == "Allow Bash? [y]es / [n]o / [a]lways for Bash: "
+    assert q == "Allow Bash? [y]es / [n]o, another way / [s]top / [a]lways for Bash: "
     assert shown == "  $ ls\n  \\x1b[31mred\\x9b\n"  # Bash: the command is the call's line
 
 

@@ -15,7 +15,7 @@ from test_subagents import make, requests_of, tc
 def test_a_denial_cancels_the_batch_before_the_next_question():
     batch = Batch()
     main = MainThread(batch.cancel)
-    perms = Permissions(interactive=True, input_fn=lambda q: "n")
+    perms = Permissions(interactive=True, input_fn=lambda q: "s")
     perms.always.add("Bash")  # the sibling's Bash would not even be asked
     ui = UI(out=io.StringIO(), err=io.StringIO(), color=False)
     denier = LabelledPermissions(perms, "general#1", ui, main, batch)
@@ -46,13 +46,13 @@ def test_sibling_gated_call_after_a_denial_is_not_run(tmp_path):
     def answer(q):
         if "Write" in q:
             denied.set()
-            return "n"
+            return "s"
         return "y"
 
     def sibling_after_denial():
         assert denied.wait(5)
         time.sleep(0.2)
-        return ("", [tc("Bash", "b1", command="touch sibling.txt")])
+        return ("", [tc("Bash", "b1", network=False, command="touch sibling.txt")])
 
     agent, b, out, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
@@ -80,8 +80,8 @@ def test_sibling_approved_command_runs_to_the_end_after_a_denial(tmp_path):
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")])],
         "job one": [deny_once_sibling_runs],
-        "job two": [("", [tc("Bash", "b1", command="touch started; sleep 1; touch finished")]), ("never", [])],
-    }, answers=lambda q: "n" if "Write" in q else "y")
+        "job two": [("", [tc("Bash", "b1", network=False, command="touch started; sleep 1; touch finished")]), ("never", [])],
+    }, answers=lambda q: "s" if "Write" in q else "y")
     r = agent.run_turn("go")
     assert r.status == "denied" and r.tool == "Write"
     assert (tmp_path / "finished").exists()  # waited for, not killed
@@ -93,7 +93,7 @@ def test_sibling_approved_command_runs_to_the_end_after_a_denial(tmp_path):
 @pytest.mark.parametrize("native", [True, False])
 def test_main_agent_denial_path_is_unchanged(tmp_path, native):
     agent, b, out, prompts = make(tmp_path, {
-        "go": [("", [tc("Bash", "b1", command="touch x")])] if native else
-              ['<tool_call>{"name": "Bash", "arguments": {"command": "touch x"}}</tool_call>'],
-    }, native=native, answers=lambda q: "n")
+        "go": [("", [tc("Bash", "b1", network=False, command="touch x")])] if native else
+              ['<tool_call>{"name": "Bash", "arguments": {"network": false, "command": "touch x"}}</tool_call>'],
+    }, native=native, answers=lambda q: "s")
     assert agent.run_turn("go").status == "denied" and not (tmp_path / "x").exists()

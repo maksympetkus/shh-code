@@ -150,7 +150,7 @@ def test_a_denied_step_stops_the_rest_and_ends_the_turn(tmp_path, native):
     batch = [steps(("Write", {"path": "f", "content": "x"}), ("Probe", {"tag": "a"}),
                    ("Write", {"path": "g", "content": "y"})), ("Probe", {"tag": "after"})]
     agent, b, out = steps_agent(tmp_path, lambda tag: ran.append(tag) or tag, batch, native=native,
-                                answers=lambda q: "n")
+                                answers=lambda q: "s")
     r = agent.run_turn("go")
     assert r.status == "denied" and r.tool == "Write" and len(b.requests) == 1
     assert ran == [] and not (tmp_path / "f").exists() and not (tmp_path / "g").exists()
@@ -173,7 +173,7 @@ def test_each_step_is_asked_about_as_on_its_own(tmp_path, native):
                    ("Write", {"path": "b", "content": "2"}))]
     agent, b, out = steps_agent(tmp_path, lambda tag: tag, batch, native=native, answers=answer)
     assert agent.run_turn("go").ok
-    assert prompts == ["Allow Write? [y]es / [n]o / [a]lways for Write: "] * 2  # one question per gated step
+    assert prompts == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "] * 2  # one question per gated step
     assert (tmp_path / "a").read_text() == "1" and (tmp_path / "b").read_text() == "2"
 
 
@@ -256,7 +256,7 @@ def test_a_denied_step_in_a_sub_agent_ends_the_parent_turn(tmp_path):
         "job one": [("", [tc(STEPS_TOOL_NAME, "s", steps=[{"tool": "Write", "arguments": {"path": "f", "content": "x"}},
                                                           {"tool": "Write", "arguments": {"path": "g", "content": "y"}}])]),
                     ("never", [])],
-    }, answers=lambda q: "n", steps=True)
+    }, answers=lambda q: "s", steps=True)
     r = agent.run_turn("go")
     assert r.status == "denied" and len(prompts) == 1
     assert not (tmp_path / "f").exists() and not (tmp_path / "g").exists()
@@ -295,7 +295,7 @@ def test_a_bash_step_that_exits_non_zero_fails(tmp_path, monkeypatch):
         return "ok", "fine"
 
     monkeypatch.setattr(agent_mod.Agent, "_execute", fake_execute)
-    agent, b, out = steps_agent(tmp_path, lambda tag: tag, [steps(("Bash", {"command": "pytest"}),
+    agent, b, out = steps_agent(tmp_path, lambda tag: tag, [steps(("Bash", {"network": False, "command": "pytest"}),
                                                                   ("Probe", {"tag": "z"}))], native=True)
     agent.tools = {**agent.tools, "Bash": BASE_TOOLS["Bash"]}
     agent.run_turn("go")

@@ -40,7 +40,7 @@ WebFetch from this machine via proxy gateway.example
   url: https://html.duckduckgo.com/html/?q=x
   html.duckduckgo.com can't be resolved on this machine; let the proxy gateway.example resolve and connect to it?
   The proxy's answer cannot be checked against private addresses.
-Let the proxy resolve it? [y]es / [n]o / [a]lways for WebFetch proxy DNS for html.duckduckgo.com this session:
+Let the proxy resolve it? [y]es / [n]o, another way / [s]top / [a]lways for WebFetch proxy DNS for html.duckduckgo.com this session:
 ```
 
 Always covers that one host. `"proxy_dns": true` in the `web` object of your own settings.json lets the proxy resolve every such name without asking; without a terminal the question is denied, and the denial names that setting. The tunnel still names the host rather than the address that was checked, because the domain-filtering proxies this was tested behind answer a tunnel to a bare IP address with their own certificate. So the proxy looks the name up again, and a DNS answer that changes between our check and the proxy's could still point it at an address inside the proxy's network; for a name only the proxy can resolve, its answer is not checked at all. That residual risk comes with running behind a proxy; without one it does not arise.
@@ -103,7 +103,7 @@ Every outgoing query and every URL is asked about, each time, unless you answere
 WebSearch via the Tinfoil websearch enclave (websearch.tinfoil.sh)
   query: rust async cancellation safety
   who sees it: Exa sees the redacted query from Tinfoil's IP
-Send this search? [y]es / [n]o / [a]lways for WebSearch via tinfoil this session:
+Send this search? [y]es / [n]o, another way / [s]top / [a]lways for WebSearch via tinfoil this session:
 ```
 
 A query or URL that contains one of the API keys or the cache secret this program has loaded (as it is or percent-encoded) is refused before you are asked, and the audit record shows it with the secret blanked out, as every web audit entry is.
@@ -129,7 +129,7 @@ WebSearch from this machine via DuckDuckGo
   query: pandas merge KeyError sku
   who sees it: DuckDuckGo sees your query and your IP
   personal details removed: home path, name
-Send this search? [y]es / [n]o / [a]lways for WebSearch via local this session:
+Send this search? [y]es / [n]o, another way / [s]top / [a]lways for WebSearch via local this session:
 ```
 
 That was `pandas merge KeyError sku Maria Berg /Users/maria/acme/etl.py` as the model wrote it. The model is told nothing new, and the audit record keeps the query that was sent and the kinds removed, never the originals. A query that would be empty afterwards is refused. A query holding a loaded API key is still refused outright, before any of this.

@@ -11,7 +11,7 @@ import time
 
 from .agent import UNREACHABLE_NEXT
 from .attestation.tinfoil import SESSION_TTL_SECONDS
-from .backends.base import IDLE, BackendError, EnclaveUnreachable, VerificationError
+from .backends.base import IDLE, BackendError, ChecksUnavailable, EnclaveUnreachable, VerificationError
 from .ui import Bold, emph
 
 USAGE = "usage: /attest [status]"
@@ -73,6 +73,9 @@ def reattest(agent, ui, sessions) -> None:
         backend.drop_session()
         ui.error(f"ATTESTATION FAILED: {e}. Nothing more is sent to {model} until its enclave passes every "
                  "check; your next message tries again from scratch.", wrap=True)
+        return
+    except ChecksUnavailable as e:  # a service the checks need is down: no check failed, nothing was sent
+        ui.error(f"error: {e}", wrap=True)
         return
     except EnclaveUnreachable as e:
         ui.error(f"error: could not reach {model}: {e}", wrap=True)

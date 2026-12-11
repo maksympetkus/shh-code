@@ -39,6 +39,8 @@ from . import ghcache, netretry
 OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 GITHUB_PROXY = "https://github-proxy.tinfoil.sh"
 GITHUB_API = "https://api.github.com"
+# how the user is told GitHub is not answering (netretry.Unanswered.service)
+GITHUB_SERVICE = "GitHub's release records (api.github.com, and Tinfoil's mirror github-proxy.tinfoil.sh)"
 STATEMENT_FIELDS = {"_type", "subject", "predicateType", "predicate"}
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _TAG_RE = re.compile(r"^[A-Za-z0-9_.+-]+$")
@@ -458,17 +460,20 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
                        cached: ghcache.Entry | None) -> tuple[httpx.Response, str]:
     global _rate_reset
     errors: list[str] = []
-    unanswered = True  # every failure so far was no answer, or a busy one (ProvenanceError.network)
+    plain: list[str] = []  # the same failures in our own words only, no text from a reply (Unanswered.detail)
+    unanswered = True  # every failure so far was no answer, or an unavailable one (ProvenanceError.network)
     limited = _limited_until()
     for base, name in ((GITHUB_API, "api.github.com"), (GITHUB_PROXY, "github-proxy.tinfoil.sh")):
         headers = {"Accept": "application/vnd.github+json"}
         if name != "api.github.com" and not proxy:
             # every way of getting here is GitHub being unavailable to us: an answer that is not breaks out above
             rest = "; ".join(errors)
-            raise GitHubUnavailable(f"could not look up {what} ({rest})", network=unanswered and bool(errors))
+            raise GitHubUnavailable(f"could not look up {what} ({rest})", network=unanswered and bool(errors),
+                                    service=GITHUB_SERVICE, detail="; ".join(plain))
         if name == "api.github.com":
             if limited is not None:
                 errors.append(rate_limit_message(limited))
+                plain.append(f"{name}: rate limited")
                 continue
             if skip_github:
                 continue
@@ -484,6 +489,7 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
                 # someone is interfering with our TLS to GitHub; never let that hand the question to the proxy
                 raise ProvenanceError("api.github.com presented a TLS certificate that does not verify") from None
             errors.append(neterr.unreachable(name, e))
+            plain.append(f"{name}: {neterr.unanswered(name, e)}")
             unanswered = unanswered and netretry.no_answer(e)
             continue
         except httpx.HTTPError as e:
@@ -492,8 +498,8 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
             # failure (a connection that broke off) is no answer, so a candidate on a newer release is passed
             # over; a reply that came whole but cannot be read (DecodingError and the like) is a real failure
             raise ProvenanceError(f"{name} broke off its {reply} reply ({type(e).__name__})",
-                                  network=isinstance(e, httpx.TransportError) and not _certificate_failure(e)) \
-                from None
+                                  network=isinstance(e, httpx.TransportError) and not _certificate_failure(e),
+                                  service=GITHUB_SERVICE, detail=f"{name} broke off the connection") from None
         if name == "api.github.com":
             if r.status_code == 304 and cached is not None:
                 ghcache.confirmed(path, cached)
@@ -508,6 +514,7 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
                 with _rate_lock:
                     _rate_reset = reset
                 errors.append(rate_limit_message(reset))
+                plain.append(f"{name}: rate limited")
                 continue
             if r.status_code == 401:
                 errors.append(f"api.github.com refused the {GITHUB_TOKEN_ENV} (HTTP 401); fix or unset it"
@@ -520,10 +527,12 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
             # the proxy refused: say why, as far as its reply tells (a few headers and the start of the body)
             detail = _refusal_detail(r)
             errors.append(f"{name}: HTTP {r.status_code}" + (f" ({detail})" if detail else ""))
-            unanswered = unanswered and netretry.busy(r.status_code)
+            plain.append(f"{name}: HTTP {r.status_code}")
+            unanswered = unanswered and netretry.unavailable(r.status_code)
             break
         errors.append(f"{name}: HTTP {r.status_code}")
-        unanswered = unanswered and netretry.busy(r.status_code)
+        plain.append(f"{name}: HTTP {r.status_code}")
+        unanswered = unanswered and netretry.unavailable(r.status_code)
         if r.status_code not in _FALLBACK_STATUSES:
             break
     limit = [e for e in errors if e.startswith("GitHub's rate limit")]
@@ -531,8 +540,9 @@ def _github_get_locked(path: str, http: httpx.Client, what: str, reply: str, ski
         rest = "; ".join(e for e in errors if e not in limit)
         hint = "" if _token() else f". {RATE_LIMIT_HINT}"
         raise ProvenanceError(f"{limit[0]} (could not look up {what}{'; ' + rest if rest else ''}){hint}",
-                              network=unanswered)
-    raise ProvenanceError(f"could not look up {what} ({'; '.join(errors)})", network=unanswered and bool(errors))
+                              network=unanswered, service=GITHUB_SERVICE, detail="; ".join(plain))
+    raise ProvenanceError(f"could not look up {what} ({'; '.join(errors)})", network=unanswered and bool(errors),
+                          service=GITHUB_SERVICE, detail="; ".join(plain))
 
 
 _SEMVER_RE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"

@@ -26,7 +26,7 @@ def agent_write_agent(native):
 @pytest.mark.parametrize("native", [True, False])
 def test_agent_after_a_denied_write_is_not_run(tmp_path, native):
     def answer(q):
-        return "n" if "Write" in q else "y"
+        return "s" if "Write" in q else "y"
 
     agent, b, out, prompts = make(tmp_path, {
         "go": [agent_write_agent(native)],

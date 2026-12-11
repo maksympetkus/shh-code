@@ -52,8 +52,8 @@ def test_a_sibling_hook_warning_survives_a_denial(tmp_path, monkeypatch):
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")])],
         "job one": [deny_once_sibling_runs],
-        "job two": [("", [tc("Bash", "b1", command="make-a-hook")]), ("never", [])],
-    }, answers=lambda q: "n" if "Write" in q else "y")
+        "job two": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]), ("never", [])],
+    }, answers=lambda q: "s" if "Write" in q else "y")
     assert agent.run_turn("go").status == "denied"
     shown = out.getvalue()
     assert PROTECTED_CHANGE_WARNING in shown and "post-checkout was created" in shown
@@ -64,7 +64,7 @@ def test_a_sub_agent_hook_warning_is_shown_without_verbose(tmp_path, monkeypatch
     fake_bash(monkeypatch, tmp_path)
     agent, b, out, _ = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")]), ("done", [])],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]), ("ran it", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]), ("ran it", [])],
     })
     assert agent.run_turn("go").status == "done"
     assert PROTECTED_CHANGE_WARNING in out.getvalue() and "post-checkout was created" in out.getvalue()

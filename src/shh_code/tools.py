@@ -398,10 +398,53 @@ def bash_flags(args: dict) -> tuple[bool, bool]:
     return network, sandboxed
 
 
+PROCESS_INFO_REFUSAL = (
+    "refused without asking: this command reads process information that can hold API keys and secrets (the word "
+    "'environ', a /proc/<pid>/ or /proc/self/ path, or `ps` with its environment option). Nobody can approve it. "
+    "Do not try another spelling or tool for it; carry on without it, or tell the user what you needed and why.")
+
+
+def _refuse_process_info(args: dict) -> None:
+    command = args.get("command")
+    if isinstance(command, str) and _reads_process_environment(command):
+        raise ToolError(PROCESS_INFO_REFUSAL)
+
+
+# a Bash call that leaves out `network` where the session offers it as a required decision (bash_params): an
+# error the model can fix, not a denial, and nothing runs
+NETWORK_DECISION_MISSING = (
+    "not run: say whether this command needs the network. Call Bash again with network set explicitly: true "
+    "if it needs the network (installing packages, downloading, git clone/fetch/pull/push, curl and the like), "
+    "false if it doesn't.")
+
+# the same, for a Bash step inside Steps (the whole list is refused before anything runs)
+STEP_NETWORK_MISSING = ("set it to true if the command needs the network (installing packages, downloading, git "
+                        "clone/fetch/pull/push, curl and the like), false if it doesn't")
+
+
+def network_decision_missing(tool: Tool, args: Any) -> bool:
+    """True when `tool` asks for a network decision (a required `network` parameter, bash_params) and the call
+    leaves it out (absent or null)."""
+    required = any(p.name == "network" and p.required for p in tool.params)
+    return required and isinstance(args, dict) and args.get("network") is None
+
+
 def bash_precheck(args: dict) -> None:
+    """The sandboxed modes ("sandbox", "network"): `network` must be given, true or false."""
+    if not isinstance(args, dict):
+        return
+    _refuse_process_info(args)
+    if args.get("network") is None:
+        raise ToolError(NETWORK_DECISION_MISSING)
+    bash_flags(args)
+
+
+def optional_network_bash_precheck(args: dict) -> None:
+    """No OS sandbox ("off", "unavailable"): `network` is ignored there, so it is not asked for."""
     if not isinstance(args, dict):
         return
     bash_flags(args)
+    _refuse_process_info(args)
 
 
 SEALED_NET = "This session is sealed: commands never get the network and always run in the sandbox."
@@ -418,6 +461,7 @@ def sealed_bash_precheck(args: dict) -> None:
     network, sandboxed = bash_flags(args)
     if network or not sandboxed:
         raise ToolError(SEALED_REFUSAL)
+    _refuse_process_info(args)
 
 
 # the shell's start-up hooks, library injection and interpreters' code-on-start-up variables: a value pointing
@@ -621,10 +665,8 @@ def bash_tool(args: dict, cwd: Path) -> str:
     again = run.secret_words.note(match and match.key) if run.secret_words is not None else False
     if match is not None:
         raise ToolError(secret_word_refusal(match, again=again))
-    if _reads_process_environment(command):
-        raise ToolError("commands that read a process environment (/proc/<pid>/environ, `ps e`, `ps eww`) are "
-                        "refused: shh-code's own environment block can still hold API keys and the session "
-                        "passphrase it was started with")
+    if _reads_process_environment(command):  # refused before the question already (bash_precheck)
+        raise ToolError(PROCESS_INFO_REFUSAL)
     # API keys, tokens, passwords, the session passphrase and other secrets (keyfile.SECRET_ENV_PATTERNS) are
     # left out of the shell's environment (the parent's /proc/<pid>/environ still holds them; see
     # _reads_process_environment)
@@ -641,7 +683,7 @@ def bash_tool(args: dict, cwd: Path) -> str:
         result = ""
         try:
             try:
-                result = _run_bash(argv, cwd, env, timeout, label)
+                result = network_hint(_run_bash(argv, cwd, env, timeout, label), run)
             finally:
                 if plan is not None:
                     plan.cleanup()
@@ -675,6 +717,29 @@ def bash_tool(args: dict, cwd: Path) -> str:
     if not ok:
         raise ToolError(text) from None
     return text
+
+
+# what a command prints when it tried to reach the network and had none (DNS lookups failing, no route), from
+# curl, git, ssh, pip/requests, npm, cargo and go; kept narrow so that the hint stays rare and right
+_NO_NETWORK_SIGNS = re.compile(
+    r"could not resolve host|couldn't resolve host|temporary failure in name resolution|network is unreachable"
+    r"|getaddrinfo failed|failed to establish a new connection|\bENOTFOUND\b|\bEAI_AGAIN\b"
+    r"|spurious network error|dial tcp: lookup ", re.IGNORECASE)
+NETWORK_HINT = ("hint: this command ran without network access (network: false); if it needs the network, run it "
+                "again with network: true.")
+_EXIT_CODE = re.compile(r"exit code: (-?\d+) ")
+
+
+def network_hint(result: str, run: BashRun) -> str:
+    """`result` with NETWORK_HINT on a line of its own when a sandboxed command that had no network failed with
+    signs of looking for it (_NO_NETWORK_SIGNS). Never for a command that had the network, ran outside the
+    sandbox, or in a sealed session (where the network can't be had)."""
+    if run.network or not run.sandboxed or getattr(run.session, "sealed", False):
+        return result
+    m = _EXIT_CODE.match(result)
+    if m is None or m.group(1) == "0" or not _NO_NETWORK_SIGNS.search(result):
+        return result
+    return f"{result}\n{NETWORK_HINT}"
 
 
 class SandboxFailure(ToolError):
@@ -947,8 +1012,13 @@ def _private_dirs() -> list[str]:
     return [d for d in out if d]
 
 
-# /proc/<pid>/environ, and globs under /proc that could spell it (/proc/$PPID/env*, /proc/*/e?viron)
-_ENVIRON_PATH = re.compile(r"/environ\b|/proc/\S*(env|[*?\[])", re.IGNORECASE)
+# After _normalize_command: the word "environ" on its own or as a path part (/proc/1/environ, `strings environ`,
+# not os.environ or environment), a /proc path naming a process (a pid, self, thread-self, or a $variable, $$ or
+# $(...) that stands for one: /proc/$PPID/, /proc/self/cmdline), and globs under /proc that could spell either
+# (/proc/*/e?viron). /proc/cpuinfo, /proc/meminfo and the like stay allowed.
+_ENVIRON_PATH = re.compile(r"(?<![\w.$-])environ(?![\w-])"
+                           r"|/proc/(?:\d|self\b|thread-self\b|\$)"
+                           r"|/proc/\S*(env|[*?\[])", re.IGNORECASE)
 _SEGMENT_SPLIT = re.compile(r"[;&|()`\n]|\$\(")
 _PS_WRAPPERS = {"sudo", "doas", "command", "exec", "nice", "nohup", "time", "env", "xargs", "watch", "timeout",
                 "stdbuf", "builtin"}
@@ -977,7 +1047,8 @@ def _ps_shows_environment(words: list[str]) -> bool:
 
 
 def _reads_process_environment(command: str) -> bool:
-    """A speed bump in front of the permission prompt, not a boundary. os.environ.pop does not change
+    """A speed bump in front of the permission prompt (bash_precheck refuses before anyone is asked), not a
+    boundary. os.environ.pop does not change
     /proc/<pid>/environ, which shows the environment a process was started with, so a command run from here
     could read shh-code's API keys or session passphrase from its parent ($PPID). This refuses the plain
     spellings; a command can always reach the same bytes some other way."""
@@ -1438,8 +1509,9 @@ def bash_description(sandboxed: bool = True, network: bool = False, unavailable:
                             "checkout) unless the user asked for them. Don't start background jobs: they keep "
                             "running, and one that holds stdout makes the call wait until the timeout." + asked)
     net = (SEALED_NET if sealed else
-           "Set network: true only for commands that need it (this session does not ask)." if network else
-           "No network unless the call sets network: true, which the user must approve.")
+           "Every call says network: true or false; true only for commands that need it (this session does "
+           "not ask)." if network else
+           "Every call says network: true or false; true needs the user's approval.")
     return _BASH_USE + ("Commands run in an OS sandbox and can write only to the project, added directories, a "
                         "session cache (XDG_CACHE_HOME) and temporary directories (TMPDIR: private to the "
                         "command, deleted afterwards); the rest, HOME included, is read-only, and sensitive "
@@ -1462,11 +1534,11 @@ def _broad(broad_root: tuple[str, bool] | None) -> str:
 
 def bash_params(mode: str = "sandbox") -> list[Param]:
     """The Bash parameters, with network and sandbox described as they work in this bash_mode."""
-    network = {"sandbox": "true if the command needs the network (installs, fetches); the user must approve. "
-                          "Default false",
-               "network": "true if the command needs the network (installing packages, fetching); this "
-                          "session does not ask. Default false"}.get(mode, "ignored: commands in this session always "
-                                                                    "reach the network")
+    decide = ("Required: true if the command needs the network (package installs, downloads, git fetch/pull/push, "
+              "curl), else false; ")
+    network = {"sandbox": decide + "true needs the user's approval",
+               "network": decide + "this session does not ask"}.get(mode, "ignored: commands in this session "
+                                                                          "always reach the network")
     sandbox = {"off": "ignored: this session has no sandbox",
                "unavailable": "ignored: no sandbox is available here, so every command runs outside it and the "
                               "user is asked each time"}.get(
@@ -1478,7 +1550,8 @@ def bash_params(mode: str = "sandbox") -> list[Param]:
                   f"max {MAX_BASH_TIMEOUT})", False)]
     if mode == "sealed":  # nothing to ask for: no network and no way out of the sandbox
         return base
-    return [*base, Param("network", "boolean", network, False), Param("sandbox", "boolean", sandbox, False)]
+    required = mode in ("sandbox", "network")  # a decision only where the sandbox keeps the network off
+    return [*base, Param("network", "boolean", network, required), Param("sandbox", "boolean", sandbox, False)]
 
 
 def bash_tool_for(session) -> Tool:
@@ -1493,7 +1566,8 @@ def bash_tool_for(session) -> Tool:
                             broad, sealed=mode == "sealed")
     if mode == "sealed":
         return replace(tool, description=desc, params=bash_params(mode), precheck=sealed_bash_precheck)
-    return replace(tool, description=desc, params=bash_params(mode))
+    precheck = bash_precheck if mode == "network" else optional_network_bash_precheck
+    return replace(tool, description=desc, params=bash_params(mode), precheck=precheck)
 
 
 TOOLS: dict[str, Tool] = {t.name: t for t in [

@@ -138,17 +138,20 @@ def test_old_arm_is_e45c85e_byte_for_byte(tmp_path):
     # todo-list line, todoview.py, whose shorter TodoWrite description gives some of it back; plus ~40 for the
     # Bash line saying secret words are refused anywhere in a command, tools._BASH_USE; plus ~70 for the main agent's
     # line on keeping the user posted with updates, and in the emulated prompt ~160 for the AskUser tool's
-    # description and the one rule standing for every tool's optional "update" argument)
+    # description and the one rule standing for every tool's optional "update" argument; plus ~40 for the line on
+    # respecting a refused call and working around it, which the user asked for; plus ~20 for Bash's network
+    # parameter, now a required decision whose description says so)
     for native in (True, False):
         new = pe.system_prompt("new", "/work/p", native=native)
         assert new != old["native" if native else "emulated"]
-        assert len(new) - len(old["native" if native else "emulated"]) <= 4050
+        assert len(new) - len(old["native" if native else "emulated"]) <= 4290
     # the native tool schemas grow too, bounded on their own (~300 tokens, plus ~25 for TodoWrite's "now", plus
     # ~40 for the Bash line on secret words, plus ~175 for the AskUser tool; the "update" property every schema gets
-    # is added in Agent.tool_schemas and measured in test_update_param.py)
+    # is added in Agent.tool_schemas and measured in test_update_param.py; plus ~15 for Bash's required network
+    # decision: its description and its place in "required")
     new_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("new")), ensure_ascii=False)
     old_schemas = json.dumps(pe.tool_schemas(pe.arm_tools("old")), ensure_ascii=False)
-    assert 0 < len(new_schemas) - len(old_schemas) <= 2260
+    assert 0 < len(new_schemas) - len(old_schemas) <= 2320
 
 
 def test_budget_guard(tmp_path):
@@ -420,7 +423,7 @@ def test_checks_run_model_code_in_the_sandbox_without_keys(tmp_path, monkeypatch
 
 DENY_BACKEND = FAKE_BACKEND.replace(
     """[call("WebFetch", url="https://docs.example.com/slug-rules", question="rules?"),""",
-    """[call("Bash", command="git commit -am x", sandbox=False),""")
+    """[call("Bash", network=False, command="git commit -am x", sandbox=False),""")
 
 
 def _child_run(tmp_path, backend_src, **extra):

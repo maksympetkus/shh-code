@@ -116,7 +116,7 @@ class Fake(Backend):
         elif "SUBTASK-SLOW" in last or ("sub-agent" in system.lower() and "slow" in last):
             chunks = [f"u{i} " for i in range(400)]
         elif "runbash" in last:
-            chunks = [_call("Bash", command="sleep 30")]
+            chunks = [_call("Bash", command="sleep 30", network=False)]
         elif "subagent" in last:
             chunks = [_call("Agent", description="probe", prompt="SUBTASK-SLOW", subagent_type="explore")]
         elif "big" in last:

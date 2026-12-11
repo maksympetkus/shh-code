@@ -333,14 +333,14 @@ def test_the_styled_preview_is_printed_before_a_short_question(term, tmp_path):
     decision = agent.permissions.check("Write", "Write(a.py)", detail)
     assert not decision.allowed
     assert agent.permissions.out.getvalue() == detail.styled + "\ncall: Write(a.py)\n"
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
 
 
 def test_a_plain_detail_is_written_before_a_short_question(tmp_path):
     asked = []
     perms = Permissions(interactive=True, input_fn=lambda q: asked.append(q) or "n", out=io.StringIO())
     perms.check("Edit", "Edit(f)", "-a\n+b\x1b[2J")
-    assert asked == ["Allow Edit? [y]es / [n]o / [a]lways for Edit: "]
+    assert asked == ["Allow Edit? [y]es / [n]o, another way / [s]top / [a]lways for Edit: "]
     assert perms.out.getvalue() == "-a\n+b\\x1b[2J\ncall: Edit(f)\n"
 
 
@@ -377,4 +377,4 @@ def test_sub_agent_permission_passes_the_styled_detail_through(term, tmp_path):
     detail = StyledDetail("plain", "STYLED")
     assert labelled.check("Write", "Write(a.py)", detail).allowed
     assert inner.out.getvalue() == "STYLED\ncall: [general#1] Write(a.py)\n" and asked == [
-        "Allow [general#1] Write? [y]es / [n]o / [a]lways for Write: "]
+        "Allow [general#1] Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]

@@ -202,14 +202,14 @@ def test_a_preview_that_cannot_be_written_puts_the_plain_detail_in_the_question(
     perms = Permissions(interactive=True, input_fn=lambda q: asked.append(q) or "y", out=Refusing())
     decision = perms.check("Write", "Write(a.py)", StyledDetail("  (1 line to a.py)\n  : x", "STYLED"))
     assert decision.allowed
-    assert asked == ["  (1 line to a.py)\n  : x\ncall: Write(a.py)\nAllow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["  (1 line to a.py)\n  : x\ncall: Write(a.py)\nAllow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
 
 
 def test_a_newline_in_the_summary_is_escaped():
     asked = []
     perms = Permissions(interactive=True, input_fn=lambda q: asked.append(q) or "n", out=io.StringIO())
     perms.check("Write", "Write(a\n╰─)", "")
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
     assert perms.out.getvalue() == "call: Write(a\\n╰─)\n"
 
 

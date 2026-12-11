@@ -78,10 +78,10 @@ def test_prompts_say_a_denial_is_final(tmp_path):
 # ------------------------------------------------------------------ 2/3. a denial is final
 
 def test_native_batch_with_second_call_denied(tmp_path):
-    answers = iter(["y", "n"])
+    answers = iter(["y", "s"])
     agent, b, out, prompts = make(tmp_path, {
-        "go": [("", [tc("Bash", "b1", command="touch one"), tc("Bash", "b2", command="touch two"),
-                     tc("Bash", "b3", command="touch three")]), ("never", [])],
+        "go": [("", [tc("Bash", "b1", network=False, command="touch one"), tc("Bash", "b2", network=False, command="touch two"),
+                     tc("Bash", "b3", network=False, command="touch three")]), ("never", [])],
     }, answers=lambda q: next(answers))
     r = agent.run_turn("go")
     assert r.status == "denied" and r.tool == "Bash"
@@ -100,9 +100,9 @@ def test_native_batch_with_second_call_denied(tmp_path):
 
 
 def test_emulated_batch_with_second_call_denied(tmp_path):
-    replies = [call("Bash", command="touch one") + call("Bash", command="touch two") + call("Read", path="one"),
-               "never"]
-    agent, b, *_ = make_agent(tmp_path, replies, answers=["y", "n"])
+    replies = [call("Bash", network=False, command="touch one") + call("Bash", network=False, command="touch two")
+               + call("Read", path="one"), "never"]
+    agent, b, *_ = make_agent(tmp_path, replies, answers=["y", "s"])
     r = agent.run_turn("go")
     assert r.status == "denied" and len(b.requests) == 1
     results = agent.history[-2]["content"]
@@ -134,7 +134,7 @@ def test_denial_in_a_sub_agent_ends_the_parent_turn(tmp_path):
         # without this wait a slow thread start lets job one's denial cancel the batch before job two has
         # sent anything (correct behaviour, but then there is no request of job two to count)
         assert two_sent.wait(5)
-        return ("", [tc("Bash", "b1", command="touch x")])
+        return ("", [tc("Bash", "b1", network=False, command="touch x")])
 
     agent, b, out, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
@@ -142,7 +142,7 @@ def test_denial_in_a_sub_agent_ends_the_parent_turn(tmp_path):
                      tc("Glob", "g1", pattern="*")]), ("never", [])],
         "job one": [deny_once_two_is_in_flight, ("never", [])],
         "job two": [slow, ("never", [])],
-    }, answers=lambda q: "n")
+    }, answers=lambda q: "s")
     started = time.monotonic()
     r = agent.run_turn("go")
     assert (r.status, r.tool) == ("denied", "Bash")
@@ -169,7 +169,7 @@ def test_ctrl_c_during_native_tools_closes_calls_and_leaves_a_marker(tmp_path):
         raise KeyboardInterrupt  # Ctrl-C at the main agent's prompt cancels the turn, it is not a denial
 
     agent, b, out, _ = make(tmp_path, {
-        "go": [("", [tc("Bash", "b1", command="touch x"), tc("Glob", "g1", pattern="*")])],
+        "go": [("", [tc("Bash", "b1", network=False, command="touch x"), tc("Glob", "g1", pattern="*")])],
     }, answers=answer)
     r = agent.run_turn("go")
     assert r.status == "cancelled" and not (tmp_path / "x").exists()
@@ -184,7 +184,7 @@ def test_ctrl_c_at_a_sub_agent_prompt_leaves_both_histories_consistent(tmp_path)
 
     agent, b, _, _ = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")])],
-        "job one": [("", [tc("Bash", "b1", command="touch ran")])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="touch ran")])],
     }, answers=answer)
     assert agent.run_turn("go").status == "cancelled"
     assert agent.history[-1] == {"role": "assistant", "content": "[interrupted by user]"}

@@ -128,6 +128,7 @@ combine-as-imports = true  # keeps "from x import a, b as c" on one line, as the
 "tests/test_p11_review_max_tokens.py" = ["F811"]
 "tests/test_instructions_shh.py" = ["F811"]
 "tests/test_p11_review_incognito.py" = ["F811"]
+"tests/test_service_down.py" = ["F811"]
 "tests/test_memory_cli.py" = ["F811"]
 "tests/test_p11_cli_repl.py" = ["F811"]
 "tests/test_provider_refusal.py" = ["F811"]

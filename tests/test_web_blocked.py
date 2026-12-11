@@ -248,7 +248,7 @@ def test_retry_runs_the_whole_fetch_again_approval_included(tmp_path):
 
 
 def test_retry_after_a_no_to_the_approval_sends_nothing(tmp_path):
-    agent, fake, prompts, out, r = run(tmp_path, sbx_block, ["y", "r", "n"])
+    agent, fake, prompts, out, r = run(tmp_path, sbx_block, ["y", "r", "s"])
     assert r.status == "denied" and [s[0] for s in fake.sent] == ["blocked"]
 
 

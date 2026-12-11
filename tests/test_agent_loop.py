@@ -85,7 +85,7 @@ def test_multi_step_tool_loop(tmp_path):
     (tmp_path / "a.txt").write_text("hello\n")
     replies = [
         "Reading.\n" + call("Read", path="a.txt"),
-        call("Edit", path="a.txt", old_string="hello", new_string="bye") + call("Bash", command="cat a.txt"),
+        call("Edit", path="a.txt", old_string="hello", new_string="bye") + call("Bash", network=False, command="cat a.txt"),
         "Changed hello to bye.",
     ]
     agent, backend, out, _ = make_agent(tmp_path, replies, answers=["y", "a"])
@@ -178,7 +178,7 @@ def test_malformed_call_triggers_repair_nudge(tmp_path):
 
 
 def test_gives_up_after_repeated_malformed_calls(tmp_path):
-    bad = '<tool_call>{"name": "Bash", "arguments": {command: ls}}</tool_call>'
+    bad = '<tool_call>{"name": "Bash", "arguments": {"network": false, command: ls}}</tool_call>'
     agent, backend, _, err = make_agent(tmp_path, [bad, bad, bad, "unused"])
     r = agent.run_turn("x")
     assert r.status == "malformed" and len(backend.requests) == 3
@@ -194,7 +194,7 @@ def test_untagged_call_nudged_then_accepted_as_answer(tmp_path):
 
 def test_denied_permission_is_returned_to_model(tmp_path):
     # a denial ends the turn: the result is in the history for the next turn, but no further request is made
-    replies = [call("Bash", command="rm -rf /"), "OK, I won't."]
+    replies = [call("Bash", network=False, command="rm -rf /"), "OK, I won't."]
     agent, backend, *_ = make_agent(tmp_path, replies, interactive=False)
     r = agent.run_turn("x")
     assert r.status == "denied" and r.tool == "Bash"
@@ -277,7 +277,7 @@ def test_bash_command_with_control_characters_is_escaped_in_prompt(tmp_path, cap
         asked.append(prompt)
         return "n"
     cmd = "echo safe\rrm -rf ~ \x1b[2K\x1b]0;title\x07\x9b31m"
-    agent, backend, out, err = make_agent(tmp_path, [call("Bash", command=cmd), "ok"])
+    agent, backend, out, err = make_agent(tmp_path, [call("Bash", network=False, command=cmd), "ok"])
     agent.permissions.input_fn = answer
     agent.run_turn("go")
     prompt = asked[0]
@@ -286,7 +286,7 @@ def test_bash_command_with_control_characters_is_escaped_in_prompt(tmp_path, cap
     written = capsys.readouterr().out
     assert "\x1b" not in written and "\r" not in written
     assert "  $ echo safe\\rrm -rf ~ \\x1b[2K\\x1b]0;title\\x07\\x9b31m\n" in written and "Bash(" not in written
-    assert prompt == "Allow Bash? [y]es / [n]o / [a]lways for Bash: "
+    assert prompt == "Allow Bash? [y]es / [n]o, another way / [s]top / [a]lways for Bash: "
     shown = out.getvalue() + err.getvalue()
     assert "\x1b" not in shown and "\r" not in shown and "\\x1b[2K" in shown
 

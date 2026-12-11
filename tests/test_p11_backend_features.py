@@ -353,13 +353,13 @@ def test_fetch_does_not_retry_certificate_failures():
     assert len(calls) == 1
 
 
-def test_amd_kds_is_retried_but_its_answer_still_checked():
-    seq = [httpx.Response(429), httpx.Response(503), httpx.Response(200, content=b"not a cert")]
+def test_amd_kds_is_retried_but_its_answer_still_checked(no_snapshot):
+    seq = [httpx.Response(429), httpx.Response(503), httpx.Response(200, content=b"not a crl")]
     http = httpx.Client(transport=httpx.MockTransport(lambda r: seq.pop(0)))
-    svc = tfa.Services(http=http, now=time.time)
+    svc = tfa.Services(http=http, now=lambda: 1791244800.0)  # 2026-10-06
     from shh_code.attestation import sevsnp
-    with pytest.raises(sevsnp.SnpError, match="did not return an ASK and ARK"):
-        svc.amd_chain("Genoa")
+    with pytest.raises(sevsnp.SnpError, match="AMD CRL does not parse"):
+        svc.amd_crl("Genoa")
     assert seq == []
 
 

@@ -195,7 +195,7 @@ def test_memory_writes_are_forced_to_user_scope(tmp_path):
 def test_chat_memory_still_asks_each_time(tmp_path):
     mem = chat_memory()
     a, b, out = chat_agent(tmp_path, [
-        native_calls(("MemoryWrite", {"title": "x fact", "body": ""})), "Not saved."], memory=mem, answers=["n"])
+        native_calls(("MemoryWrite", {"title": "x fact", "body": ""})), "Not saved."], memory=mem, answers=["s"])
     assert a.run_turn("remember x").status == "denied"
     assert mem.store.load("user") == []
 

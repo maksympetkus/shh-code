@@ -222,7 +222,7 @@ def test_erase_row_above_clears_the_left_over_status_row():
 # ------------------------------------------------------------------ 13. "you denied" on screen
 
 def test_denial_says_you_on_screen_and_the_user_to_the_model(tmp_path):
-    agent, _, out, _ = make_agent(tmp_path, [call("Write", path="w.txt", content="x")], answers=["n"])
+    agent, _, out, _ = make_agent(tmp_path, [call("Write", path="w.txt", content="x")], answers=["s"])
     assert agent.run_turn("go").status == "denied"
     assert "Stopped: you denied Write, so the turn ended." in out.getvalue()
     assert "the user denied" not in out.getvalue()

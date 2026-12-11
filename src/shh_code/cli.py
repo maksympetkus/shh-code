@@ -62,7 +62,16 @@ from .agent import (
     layout_unsupported,
     policy_outdated,
 )
-from .backends.base import IDLE, MODELS, AttestationReport, Backend, BackendError, ProviderRefusal, VerificationError
+from .backends.base import (
+    IDLE,
+    MODELS,
+    AttestationReport,
+    Backend,
+    BackendError,
+    ChecksUnavailable,
+    ProviderRefusal,
+    VerificationError,
+)
 from .backends.sampling import EFFORTS, reasoning_params
 from .banner import Notice, Row, Startup
 from .historysearch import earlier_messages
@@ -1012,8 +1021,9 @@ def startup_logo(args: argparse.Namespace, ui: UI, **kw):
 
 def _ask_withdrawn_with(backend: Backend, permissions) -> None:
     """Point the backend's withdrawn-release question (backends/tinfoil.py WithdrawnPolicy) at `permissions`: a
-    yes/no question with no "always", which --yes never answers and which is refused without a terminal, with
-    the warning itself as the reason."""
+    yes/no question with no "always", which --yes and auto mode never answer and which is refused without a
+    terminal, with the warning itself as the reason. The new-release-line and expired-collateral questions go the
+    same way."""
     policy = getattr(backend, "withdrawn", None)
     if policy is None:
         return
@@ -1021,13 +1031,18 @@ def _ask_withdrawn_with(backend: Backend, permissions) -> None:
 
     def ask(text: str) -> bool:
         return permissions.ask("withdrawn release", text, WITHDRAWN_QUESTION, always_ok=False,
-                               no_terminal=text).allowed
+                               no_terminal=text, denial=False).allowed  # not a tool call: a plain yes or no
 
     def ask_line(text: str) -> bool:  # a model's release line this install has not accepted (tfa.NewLine)
         return permissions.ask("new release line", text, NEW_LINE_QUESTION, always_ok=False,
-                               no_terminal=f"{text} {NEW_LINE_NO_TERMINAL}").allowed
+                               no_terminal=f"{text} {NEW_LINE_NO_TERMINAL}", denial=False).allowed
+
+    def ask_stale(text: str, question: str) -> bool:  # expired collateral, its issuer down (collateral.Stale)
+        return permissions.ask("expired revocation data", text, question, always_ok=False, no_terminal=text,
+                               denial=False).allowed
     policy.asker = ask
     policy.line_asker = ask_line
+    policy.stale_asker = ask_stale
 
 
 def attest_with_logo(args: argparse.Namespace, backend: Backend, ui: UI, model: str, **kw):
@@ -1068,6 +1083,10 @@ def attest_with_logo(args: argparse.Namespace, backend: Backend, ui: UI, model: 
         stop(False)
         ui.error(f"ATTESTATION FAILED: {e}", wrap=True)
         return EXIT_VERIFY
+    except ChecksUnavailable as e:  # a service the checks need is down: no check failed, nothing was sent
+        stop(False)
+        ui.error(f"error: {e.lead}. Try again in a few minutes.", wrap=True)
+        return EXIT_INCOMPLETE
     except BackendError as e:
         stop(False)
         ui.error(f"error: attestation request failed: {e}")
@@ -2135,6 +2154,9 @@ def _model_command(rest: str, agent, ui: UI, sessions: Sessions | None) -> None:
     except VerificationError as e:
         ui.error(f"ATTESTATION FAILED: {e}; staying on {current}.", wrap=True)
         return
+    except ChecksUnavailable as e:  # a service the checks need is down: no check failed, nothing was sent
+        ui.error(f"error: {e.lead}; staying on {current}.", wrap=True)
+        return
     except BackendError as e:
         ui.error(f"error: could not reach {name}: {e}; staying on {current}.")
         return
@@ -2708,6 +2730,9 @@ def _session_command(command: str, rest: str, agent, ui: UI, interactive: bool, 
         else:
             backend, fresh = agent.backend, True
             report = backend.attest(model)
+    except ChecksUnavailable as e:  # a service the checks need is down: no check failed, nothing was sent
+        ui.error(f"error: {e.lead}; staying in the current conversation.", wrap=True)
+        return
     except (VerificationError, BackendError) as e:
         ui.error(f"ATTESTATION FAILED: {e}; staying in the current conversation.", wrap=True)
         return

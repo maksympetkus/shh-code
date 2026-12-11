@@ -42,7 +42,7 @@ SCRIPT = textwrap.dedent("""
             if "<tool_result" in last:
                 chunks = ["AFTER-TOOL"]
             elif "runbash" in last:
-                chunks = ['<tool_call>{"name": "Bash", "arguments": {"command": "echo hi"}}</tool_call>']
+                chunks = ['<tool_call>{"name": "Bash", "arguments": {"network": false, "command": "echo hi"}}</tool_call>']
             elif "slow" in last:
                 chunks = [f"t{i} " for i in range(400)]  # 20 s if nothing stops it
             elif "short" in last:
@@ -166,12 +166,31 @@ def test_esc_at_a_permission_question_answers_no_and_does_not_interrupt(term):
     term.send("runbash\r")
     term.pump(lambda s: "Allow" in s and asked(s))
     term.send("\x1b[D")  # an arrow key is ignored
-    term.send("\x1b")  # Esc answers no, at once
-    term.pump(lambda s: "denied" in s.lower())
+    term.send("\x1b")  # Esc answers "no, and stop", at once: the turn stops as after [s]top, not as an interrupt
+    term.pump(lambda s: "denied" in s.lower() and "Stopped:" in s)
     term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "interrupted (Esc)" not in term.text() and "AFTER-TOOL" not in term.text()
     term.send("ok then\r")
     term.pump(lambda s: "QUICK-THEN" in s)
+
+
+def test_no_another_way_at_a_permission_question_lets_the_model_go_on(term):
+    term.send("runbash\r")
+    term.pump(lambda s: "Allow" in s and asked(s))
+    assert "[y]es/[n]o,anotherway/[s]top/[a]lwaysforBash" in "".join(term.text().split())
+    term.send("n\r")
+    term.pump(lambda s: "AFTER-TOOL" in s)  # the refusal went back as the result and the model replied
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
+    assert "Stopped:" not in term.text() and "interrupted" not in term.text()
+
+
+def test_stop_at_a_permission_question_ends_the_turn(term):
+    term.send("runbash\r")
+    term.pump(lambda s: "Allow" in s and asked(s))
+    term.send("s\r")
+    term.pump(lambda s: "Stopped:" in s)
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
+    assert "AFTER-TOOL" not in term.text()
 
 
 def test_yes_at_a_permission_question_still_works_and_ctrl_c_there_cancels(term):

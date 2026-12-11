@@ -70,7 +70,7 @@ M1 = "Write(e" + "́" * 70 + "Allow Bash(ok))"
 def test_combining_marks_in_the_summary_cannot_push_text_to_column_0():
     perms, asked = plain_perms(80)
     perms.check("Write", M1, "")
-    question = "Allow Write? [y]es / [n]o / [a]lways for Write: "
+    question = "Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "
     assert asked == [question]
     rows = stacked_screen(perms.out.getvalue() + asked[0], 80)
     assert [r for r in rows if r.startswith("Allow")] == [question.rstrip()]
@@ -81,7 +81,7 @@ def test_an_outside_directory_never_reaches_the_question_at_45_columns():
     real = Path("/tmp/↪ rm/x.txt")
     perms, asked = plain_perms(45)
     perms.ask_path("Write", "write", real, real.parent)
-    question = "Allow? [y]es once / [n]o / [a]lways for this directory this session: "
+    question = "Allow? [y]es once / [n]o, another way / [s]top / [a]lways for this directory this session: "
     assert asked == [question]
     rows = stacked_screen(perms.out.getvalue() + asked[0], 45)
     assert not [r for r in rows if r.startswith("↪ rm")]
@@ -105,10 +105,10 @@ def test_enclosing_and_stacked_marks_stay_off_column_0_on_a_screen(width):
 def test_a_sub_agent_is_named_in_the_question_and_its_summary_above():
     perms, asked = plain_perms(80)
     perms.check("Write", "[explore#1] Write(a.txt)", "", asker="explore#1")
-    assert asked == ["Allow [explore#1] Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow [explore#1] Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
     perms, asked = plain_perms(80)
     perms.check("Write", "Write(a.txt)", "", asker="x] Write(evil")  # not a label of ours: left out
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
 
 
 def test_only_registry_tool_names_reach_the_question():
@@ -180,5 +180,5 @@ def test_a_stream_that_cannot_be_written_still_lays_out_the_detail():
     perms = Permissions(interactive=True, input_fn=lambda q: asked.append(q) or "n", out=Refusing())
     perms.check("Bash", "Bash(x)", "  $ " + "y" * 100)
     lines = asked[0].split("\n")
-    assert lines[-1] == "Allow Bash? [y]es / [n]o / [a]lways for Bash: "
+    assert lines[-1] == "Allow Bash? [y]es / [n]o, another way / [s]top / [a]lways for Bash: "
     assert all(ln.startswith(("  ", "> ")) and len(ln) <= 39 for ln in lines[:-1]), lines

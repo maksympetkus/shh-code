@@ -29,7 +29,8 @@ Routing (per operation; see settings.py for the "web" object of the user setting
 Approval
 
   Every query and URL is shown exactly (control characters made visible) with the backend and who sees what,
-  and the user answers [y]es, [n]o or [a]lways. "Always" covers one (tool, backend) pair for the session:
+  and the user answers [y]es, [n]o (another way), [s]top or [a]lways. "Always" covers one (tool, backend) pair
+  for the session:
   WebFetch via tinfoil does not cover WebFetch via local, nor the local fallback, which is asked for each
   call: "always" does not answer it. A plain http:// URL fetched from this machine is asked every time and
   "always" does not cover it either. For a public SearXNG instance "always" covers that instance only, so a
@@ -547,14 +548,16 @@ class WebAccess:
     def __init__(self, routing: Routing | None = None, backends=None, *, incognito: bool = False,
                  identity: outbound.Identity | None = None, withdrawn=None) -> None:
         """`identity`: what the outbound rules look for (outbound.local_identity(), read on first use, when
-        None). `withdrawn`: the model backend's WithdrawnPolicy, so a withdrawn websearch release is asked about
-        like a model's (None: refused)."""
+        None). `withdrawn`: the model backend's WithdrawnPolicy, so a withdrawn websearch release (and expired
+        revocation data, collateral.py) is asked about like a model's (None: refused)."""
         self.routing = routing or Routing()
         self._identity = identity
         self.backends = backends if backends is not None else WebBackends(
             incognito=incognito, fetch_options={"proxy_dns": self.routing.proxy_dns},
             pool_options={"rotate": self.routing.searxng_rotate},
-            enclave_options={"withdrawn": withdrawn.decide} if withdrawn is not None else None)
+            enclave_options={"withdrawn": withdrawn.decide,
+                             **({"stale": withdrawn.decide_stale} if hasattr(withdrawn, "decide_stale") else {})}
+            if withdrawn is not None else None)
         self.incognito = incognito
         self.enabled = self.routing.any_on
         self.enclave: EnclaveSummary | None = None

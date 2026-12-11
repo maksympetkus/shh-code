@@ -522,12 +522,14 @@ def test_live_a_secret_replaced_on_the_host_mid_command_stays_hidden(proj, home)
 @live
 def test_live_process_environment_outside_the_sandbox_is_out_of_reach(proj, home):
     """A process outside the sandbox holding a secret in its exec-time environment (shh-code itself, before the
-    restart without it): the pid namespace hides it from `ps` and /proc."""
+    restart without it): the pid namespace hides it from `ps` and /proc. The command spells the path so that the
+    word check in front of the question (tools._reads_process_environment) does not see it: this is about the
+    sandbox."""
     helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
                               env={"PATH": os.environ.get("PATH", ""), "X_TOKEN": FAKE + "env"})
     try:
         ok, text = run_live(proj, f"P=ps; $P -E -ww -p {helper.pid} 2>/dev/null; "
-                                  f"E=environ; cat /proc/{helper.pid}/$E 2>/dev/null | tr '\\0' '\\n'; echo done",
+                                  f"R=/pr; E=envi; cat ${{R}}oc/{helper.pid}/${{E}}ron 2>/dev/null | tr '\\0' '\\n'; echo done",
                             home=home)
     finally:
         helper.kill()

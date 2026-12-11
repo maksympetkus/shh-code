@@ -35,7 +35,7 @@ from dataclasses import dataclass
 import httpx
 
 from .. import ehbp, jsondepth, neterr, tlspin
-from ..attestation import ghcache, netretry, provenance, releasefloor, tinfoil as tfa
+from ..attestation import collateral, ghcache, netretry, provenance, releasefloor, tinfoil as tfa
 from . import sampling
 from .base import (
     ATTEST,
@@ -53,6 +53,7 @@ from .base import (
     Backend,
     BackendError,
     Check,
+    ChecksUnavailable,
     ConnectionDropped,
     EnclaveUnreachable,
     ModelInfo,
@@ -171,12 +172,21 @@ PATIENT_NOTE = "no enclave answered quickly; trying again with a longer wait…"
 # spend a connect and a read timeout on the CONNECT before the knock's own) counts as no answer in time
 PROBE_WORKERS = 64
 SKIPPED_SHOWN = 3  # unreachable hosts named in the attestation details; the rest are counted
+# A host whose checks could not be made because a third-party service they need (AMD's KDS, Intel's PCS,
+# NVIDIA's NRAS, GitHub) did not answer, or answered that it is down, is never used: attest() moves on to the
+# next host, which has to pass every check in full. Those services are shared by every host, so after this
+# many such hosts in one attestation it stops and says which service is down (ChecksUnavailable)
+UNCHECKED_TRIES = 3
 STRICT_TEXT = "strict: response AEAD-bound to attested key ✓"
 
 GRACE_LIMIT = ("This enclave runs an older release that the provider still lists. The provider publishes no "
                "security advisories, so an old release with a known problem is trusted until it is withdrawn.")
 WITHDRAWN_LIMIT = ("Withdrawn release: the provider has pulled a release this enclave runs, and you chose to continue. "
                    "Everything else was verified, but the software is something its own maker has withdrawn.")
+
+STALE_LIMIT = ("Expired revocation data: a revocation list or TCB data this check relies on has expired and its issuer "
+               "wasn't answering, and you chose to use the old copy for this session. A chip, machine or signing "
+               "key revoked after it expired wouldn't be caught.")
 
 
 class WithdrawnPolicy:
@@ -185,7 +195,11 @@ class WithdrawnPolicy:
     /model, the outbound scrub) meets it first. `asker` is given the warning and returns the user's answer; the
     CLI points it at Permissions.ask (yes/no only: no "always", and --yes does not answer it), which refuses
     without a terminal. With no asker every withdrawn release is refused. `before_ask` runs first (the startup
-    logo stops its animation there). Inside silent() nothing is asked or remembered: the release is refused."""
+    logo stops its animation there). Inside silent() nothing is asked or remembered: the release is refused.
+
+    It asks the new-release-line question (decide_line) and the expired-collateral question (decide_stale) the
+    same way. Questions are put on the terminal from the main thread only: a sub-agent's thread binds a route to
+    it (bind_thread_hop, subagent._work), and any other thread gets a no without a question."""
 
     def __init__(self) -> None:
         self.asker: Callable[[str], bool] | None = None
@@ -193,10 +207,34 @@ class WithdrawnPolicy:
         # The CLI points it at Permissions.ask like `asker`; None refuses every new line
         self.line_asker: Callable[[str], bool] | None = None
         self.line_answers: dict[tuple[str, str], bool] = {}
+        # the expired-collateral question (attestation/collateral.py Stale): asked with its text and question,
+        # returns the answer. The CLI points it at Permissions.ask like `asker`; None refuses every expired piece.
+        # A yes or a no holds for that piece for the rest of the run
+        self.stale_asker: Callable[[str, str], bool] | None = None
+        self.stale_answers: dict[str, bool] = {}
         self.before_ask: Callable[[], None] | None = None
         self.answers: dict[tuple[str, str], bool] = {}
         self._lock = threading.RLock()
         self._local = threading.local()
+
+    def bind_thread_hop(self, hop: Callable[[Callable[[], bool]], bool | None] | None) -> None:
+        """Put this thread's questions to the user through `hop`, which runs the question on the main thread and
+        returns its answer (None: the question could not be asked, which is a no). None undoes it."""
+        self._local.hop = hop
+
+    def _put(self, question: Callable[[], bool]) -> bool | None:
+        """Ask on this thread if it is the main one, or through its hop if it has one. None when it could not be
+        asked (another thread with no hop, or the hop gave up): a no the caller does not remember."""
+        hop = getattr(self._local, "hop", None)
+        if hop is not None:
+            got = hop(question)
+            return None if got is None else bool(got)
+        if threading.current_thread() is not threading.main_thread():
+            return None  # nowhere to show a question from here: never a terminal read off the main thread
+        if self.before_ask is not None:
+            with contextlib.suppress(Exception):
+                self.before_ask()
+        return bool(question())
 
     @contextlib.contextmanager
     def silent(self):
@@ -212,12 +250,12 @@ class WithdrawnPolicy:
         with self._lock:
             if key in self.answers:
                 return self.answers[key]
-            if getattr(self._local, "silent", False) or self.asker is None:
+            asker = self.asker
+            if getattr(self._local, "silent", False) or asker is None:
                 return False
-            if self.before_ask is not None:
-                with contextlib.suppress(Exception):
-                    self.before_ask()
-            ok = bool(self.asker(w.text))
+            ok = self._put(lambda: asker(w.text))
+            if ok is None:
+                return False
             self.answers[key] = ok
             return ok
 
@@ -233,13 +271,34 @@ class WithdrawnPolicy:
         with self._lock:
             if key in self.line_answers:
                 return self.line_answers[key]
-            if self.is_silent or self.line_asker is None:
+            asker = self.line_asker
+            if self.is_silent or asker is None:
                 return False
-            if self.before_ask is not None:
-                with contextlib.suppress(Exception):
-                    self.before_ask()
-            ok = bool(self.line_asker(nl.text))
+            ok = self._put(lambda: asker(nl.text))
+            if ok is None:
+                return False
             self.line_answers[key] = ok
+            return ok
+
+    def stale_answer(self, st: collateral.Stale) -> bool:
+        """An answer already given in this run for st's piece, never a new question (False when none)."""
+        with self._lock:
+            return self.stale_answers.get(st.key, False)
+
+    def decide_stale(self, st: collateral.Stale) -> bool:
+        """May the expired piece st.key be used for the rest of this run while its issuer is not answering? Asked
+        once per piece per run; a yes or a no holds for the run. Silent, or with no one to ask, it is a no that
+        is not remembered."""
+        with self._lock:
+            if st.key in self.stale_answers:
+                return self.stale_answers[st.key]
+            asker = self.stale_asker
+            if self.is_silent or asker is None:
+                return False
+            ok = self._put(lambda: asker(st.text, st.question))
+            if ok is None:
+                return False
+            self.stale_answers[st.key] = ok
             return ok
 
 
@@ -484,6 +543,25 @@ def unreachable_error(model: str, unreachable: dict[str, str], source: str | Non
     return EnclaveUnreachable(f"{text} {NETWORK_HINT}", timed_out=timed_out)
 
 
+def service_down_words(service: str | None, detail: str | None) -> str:
+    """"AMD's certificate service (kdsintf.amd.com) is not answering (HTTP 500)", from the service and detail
+    of a check that could not be made (tfa.AttestationFailed.service, .detail); our own words only."""
+    who = service or "a service its attestation checks need"
+    return f"{who} is not answering" + (f" ({detail})" if detail else "")
+
+
+def checks_unavailable_error(model: str, unchecked: dict[str, tuple[str | None, str | None]]) -> ChecksUnavailable:
+    """The error when no host for `model` could be checked because services its checks need did not answer:
+    each such service named once, with what it did. Nothing was sent to any host."""
+    seen: dict[tuple[str | None, str | None], None] = dict.fromkeys(unchecked.values())
+    if len(seen) == 1:
+        why = service_down_words(*next(iter(seen)))
+    else:
+        why = "services its attestation checks need are not answering (" + "; ".join(
+            f"{service or 'a service'}: {detail or 'no answer'}" for service, detail in seen) + ")"
+    return ChecksUnavailable(f"couldn't verify {model}: {why}, so nothing was sent")
+
+
 SKIPPED_PREFIX = "skipped "  # the count line; cli.py shows it as a notice in the default banner
 SKIPPED_DETAIL_PREFIX = "skipped hosts: "  # the details line; --verbose and /attest only
 
@@ -720,6 +798,8 @@ class TinfoilBackend(Backend):
         releasefloor.persist(write=not self.incognito)
         # GitHub release lookups, shared by every backend of the run; on disk only when not incognito
         ghcache.enable(disk=not self.incognito)
+        # AMD's and Intel's revocation lists and TCB data, kept within their signed windows; the same
+        collateral.enable(disk=not self.incognito)
         self._services_arg = services
         self._services = services or self._default_services
         self._clone_of: TinfoilBackend | None = None
@@ -747,6 +827,9 @@ class TinfoilBackend(Backend):
         # hosts skipped in the last attest() because their attestation is in a collateral layout this version
         # can't verify (tfa.UnsupportedLayout): host -> reason. Never used; nothing was sent to them
         self.new_layout: dict[str, str] = {}
+        # hosts not checked in the last attest() because a service their checks need did not answer: host ->
+        # (service, detail) as tfa.AttestationFailed gives them. Never used; nothing was sent to them
+        self.unchecked: dict[str, tuple[str | None, str | None]] = {}
         self.host_cooldown = host_cooldown or HostCooldown()  # shared with clones: see HostCooldown
         # where the last attest()'s host list came from (FROM_ROUTER, FROM_EARLIER, FROM_BUILT_IN; host_list)
         self.host_source: str | None = None
@@ -849,6 +932,7 @@ class TinfoilBackend(Backend):
         self.unreachable = {}
         self.refused_line = {}
         self.new_layout = {}
+        self.unchecked = {}
         self._status(phase, "finding the enclave host")
         self.host_source = None
         candidates = self.candidate_hosts(model)
@@ -877,11 +961,20 @@ class TinfoilBackend(Backend):
                     report = self._prefer_latest(model, spec, report, hosts[i + 1:], phase)
                     self._record_floors()
                     return report
+                if len(self.unchecked) >= UNCHECKED_TRIES:
+                    break
+            if len(self.unchecked) >= UNCHECKED_TRIES:
+                break
             if not groups and not patient and self._knocked and not self._knock_answers:
                 # no host answered the knock at all: one more round, with a longer wait, before giving up
                 patient = True
                 self._note(PATIENT_NOTE)
                 groups.append((hosts_known, PATIENT_PROBE_TIMEOUT))
+        if self.unchecked:
+            # a service the checks need is down: no check failed, so this is not an attestation failure, but no
+            # host could be used either. Every host is tried again, from scratch, next time
+            self.host_cooldown.start_over(model)
+            raise checks_unavailable_error(model, self.unchecked)
         if self.new_layout and not self.refused_line and not self.unreachable:
             # every host is on a layout this version can't verify: fail closed, saying so plainly
             raise VerificationError(layout_failure(model, self.new_layout))
@@ -926,10 +1019,11 @@ class TinfoilBackend(Backend):
 
     def _attest_host(self, model: str, spec: tfa.ModelSpec, host: str, phase: str, *,
                      candidate: bool = False, deadline: float | None = None) -> AttestationReport | None:
-        """Attest `host` in full and open the session on it; None when it could not be reached, or when it failed
-        only on the config policy, GPU consistency, the local release floor of a still listed release or the
-        new-line question (recorded, so the caller moves on). Anything else the host answered that is not a
-        passing attestation raises. Release floors are not recorded here (see _record_floors).
+        """Attest `host` in full and open the session on it; None when it could not be reached, when a third-party
+        service its checks need did not answer (recorded in `unchecked`), or when it failed only on the config
+        policy, GPU consistency, the local release floor of a still listed release or the new-line question
+        (recorded, so the caller moves on). Anything else the host answered that is not a passing attestation
+        raises. Release floors are not recorded here (see _record_floors).
 
         `candidate`: a host looked at only for a newer release (_prefer_latest). Its questions are answered no
         without asking and such a refusal returns None (with a dim note unless it was the new-line question);
@@ -987,10 +1081,15 @@ class TinfoilBackend(Backend):
             svc.record_floors = False  # only the host finally used records them (_record_floors)
             if candidate:  # an extra host looked at only for a newer release: it never asks, it is just refused
                 svc.withdrawn, svc.new_line = (lambda w: False), (lambda nl: False)
+                svc.stale = self.withdrawn.stale_answer  # an earlier answer about a piece holds; nothing is asked
             if svc.withdrawn is None:
                 svc.withdrawn = self.withdrawn.decide
             if svc.new_line is None:
                 svc.new_line = self.withdrawn.decide_line
+            if svc.stale is None:
+                svc.stale = self.withdrawn.decide_stale
+            if svc.note is None:
+                svc.note = self._note
         try:
             verified = tfa.verify_document(doc, nonce, host, spec, svc)
         except tfa.UnsupportedLayout as e:
@@ -1022,8 +1121,17 @@ class TinfoilBackend(Backend):
             err.model_text = e.model_text
             raise err from None
         except tfa.AttestationFailed as e:
-            if candidate and e.network:
-                raise _CandidateUnchecked("a service its checks need did not answer") from None
+            if e.network:
+                # a service its checks need (AMD, Intel, NVIDIA, GitHub) did not answer, or answered that it is
+                # down: the host was not checked, so it is never used and nothing is sent to it. The caller moves
+                # on to the next host, which has to pass every check in full; when no host could be checked,
+                # attest() says which service is down (ChecksUnavailable), not that a check failed
+                if candidate:
+                    raise _CandidateUnchecked("a service its checks need did not answer") from None
+                self.unchecked[host] = (e.service, e.detail)
+                if not self.withdrawn.is_silent:
+                    self._note(f"skipped {host}: couldn't check it, {service_down_words(e.service, e.detail)}")
+                return None
             # any other failure of a reachable enclave is a hard stop, never a reason to try another; the checks
             # go with it, so a failed re-attestation can list them as the startup does
             err = VerificationError(str(e))
@@ -1138,7 +1246,8 @@ class TinfoilBackend(Backend):
                                  checks=list(v.checks), limits_line=LIMITS_LINE,
                                  limits=list(LIMITS) + ([PROXY_LIMIT] if v.freshness_via_proxy else [])
                                  + ([GRACE_LIMIT] if v.grace else [])
-                                 + ([WITHDRAWN_LIMIT] if getattr(v, "withdrawn", ()) else []), summary=summary,
+                                 + ([WITHDRAWN_LIMIT] if getattr(v, "withdrawn", ()) else [])
+                                 + ([STALE_LIMIT] if getattr(v, "stale", ()) else []), summary=summary,
                                  audit={"enclave_host": v.host, "release": f"{v.repo}@{v.tag}",
                                         **({"layout": "config-registry", "config_identity": v.repo,
                                             "config_revision": v.tag, "config_scope": v.config_scope,
@@ -1154,6 +1263,8 @@ class TinfoilBackend(Backend):
                                         **({"release_older": "; ".join(v.older)} if getattr(v, "older", ())
                                            else {}),
                                         **({"withdrawn": "; ".join(v.withdrawn)} if getattr(v, "withdrawn", ())
+                                           else {}),
+                                        **({"expired_collateral": "; ".join(v.stale)} if getattr(v, "stale", ())
                                            else {})})
 
     def _probe_models(self, s: _Session) -> int | None:

@@ -59,7 +59,7 @@ def test_a_path_with_the_instructions_tag_reaches_the_model_escaped(proj, monkey
     fake_run(monkeypatch, effect)
     if step is not None:
         pressed = ctrl_c_at(monkeypatch, Agent, step)
-    reply = ("", [bash("b1", "x")]) if native else emu("Bash", command="x")
+    reply = ("", [bash("b1", "x")]) if native else emu("Bash", network=False, command="x")
     agent, b, out = make(proj, {"go": [reply, ("done", []) if native else "done"]}, native=native)
     assert run(agent) in ("done", "cancelled", "raised")
     if step is not None:
@@ -98,7 +98,7 @@ def test_a_sub_agent_path_with_the_instructions_tag_reaches_the_parent_escaped(t
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [("", call) if native else emu("Agent", description="one", prompt="job one"),
                ("done", []) if native else "done"],
-        "job one": [("", [tc("Bash", "b1", command="x")]) if native else emu("Bash", command="x"),
+        "job one": [("", [tc("Bash", "b1", network=False, command="x")]) if native else emu("Bash", network=False, command="x"),
                     (f"report {OPEN}quoted{CLOSE}", [])],
     }, native=native)
     agent.recorder = Recorder()
@@ -125,7 +125,7 @@ def _straggler(tmp_path, monkeypatch, native):
         emu("Agent", description="one", prompt="job one")
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [first, ("next done", []) if native else "next done"],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]) if native else emu("Bash", command="make-a-hook"),
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]) if native else emu("Bash", network=False, command="make-a-hook"),
                     ("never", [])],
     }, native=native)
     agent.recorder = Recorder()

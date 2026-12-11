@@ -7,12 +7,12 @@ nras), which the Tinfoil path uses for its TDX enclaves.
 The DCAP collateral in fixtures/intel_pcs is what Intel's PCS (api.trustedservices.intel.com, v4) answered on
 2026-12-01, bodies byte for byte and the issuer-chain headers as sent (URL-encoded): the TCB info for the quote's
 FMSPC 90c06f000000 and for another TDX platform (50806f000000), the TDX QE identity, and both PCK CRLs. The root
-CA CRL (IntelSGXRootCA.der) is Intel's, signed by the SGX root CA, valid 2026-02-26 to 2027-02-26; it was not
-fetched from certificates.trustedservices.intel.com because that host was not yet allowed in the sandbox.
+CA CRL (IntelSGXRootCA.der) is Intel's, signed by the SGX root CA, valid 2026-02-26 to 2027-02-26; a live fetch
+from certificates.trustedservices.intel.com on 2026-12-10 returned the same bytes.
 headers.json also holds the Content-Type each PCS answer came with (captured live on 2026-12-01; none came with a
-Content-Encoding), and IntelPCS serves them. The root CA CRL's Content-Type, binary/octet-stream, was not captured
-here (the sandbox firewall still answers 403 for that host): Intel's live answer was observed from a user's machine
-on 2026-12-08, in the error shh-code gave when it still refused that type (see fixtures/intel_pcs/README.md)."""
+Content-Encoding), and IntelPCS serves them. The root CA CRL's Content-Type, binary/octet-stream, was first
+observed from a user's machine on 2026-12-08 and confirmed by a live fetch here on 2026-12-10, with no
+Content-Encoding (see fixtures/intel_pcs/README.md)."""
 from __future__ import annotations
 
 import base64

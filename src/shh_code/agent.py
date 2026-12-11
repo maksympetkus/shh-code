@@ -17,11 +17,13 @@ How a turn ends (TurnResult.status):
                        with CUT_MARK and TurnResult.cut is set
   cut                  the reply hit max_tokens with nothing usable: it spent the cap on reasoning, or was cut
                        inside a tool call (which is not run); TurnResult.reason says which
-  denied               a gated tool call was denied (by the user, or because there was no one to ask and no --yes,
-                       or --allow-bash for Bash); TurnResult.tool names it. The denied call and every call after it
-                       get a result saying so, and no further request is made: the user decides how to go on. A
-                       denial inside a sub-agent ends that sub-agent, its siblings and the parent's turn the same
-                       way. A non-interactive run ends with exit code PERMISSION_EXIT.
+  denied               a gated tool call was denied with "stop" (or Esc, or because there was no one to ask and no
+                       --yes, or --allow-bash for Bash), or DENIAL_CAP calls were refused in the turn; TurnResult.tool
+                       names the last one. The denied call and every call after it get a result saying so, and no
+                       further request is made: the user decides how to go on. A "stop" inside a sub-agent ends that
+                       sub-agent, its siblings and the parent's turn the same way. A non-interactive run ends with
+                       exit code PERMISSION_EXIT. The user's "no, another way" is not an end: the model is told to go
+                       on without that call (Agent._denied).
   cancelled            Ctrl-C (also at a permission prompt) or the batch was stopped
   verification_failed  a reply (or a sub-agent's reply) failed verification: a hard stop for the turn and its
                        sub-agents, the session is dropped
@@ -80,6 +82,7 @@ from .backends.base import (
     AttestationReport,
     Backend,
     BackendError,
+    ChecksUnavailable,
     ConnectionDropped,
     EnclaveUnreachable,
     ProviderRefusal,
@@ -93,7 +96,7 @@ from .backends.sampling import SamplingError, check_effort, reasoning_params
 from .batchbox import STEP_NOT_RUN, BatchBox, start_line
 from .instructions import INSTRUCTION_WARNING, InstructionTree, is_instruction_file
 from .memory import TOOL_NAMES as MEMORY_TOOL_NAMES, WRITE_TOOLS as MEMORY_WRITE_TOOLS, CommittedInterrupt
-from .permissions import APPROVED_BY_USER, GATED_TOOLS, USER_DENIED, Permissions
+from .permissions import APPROVED_BY_USER, GATED_TOOLS, USER_DENIED, USER_REFUSALS, Permissions
 from .preview import (
     MAX_STYLED_CHARS,
     TRIMMED,
@@ -129,6 +132,7 @@ from .tools import (
     AGENT_TOOL as _BASE_AGENT_TOOL,
     AGENT_TOOL_NAME,
     MAX_STEPS,
+    STEP_NETWORK_MISSING,
     STEPS_TOOL,
     STEPS_TOOL_NAME,
     TOOLS,
@@ -147,6 +151,7 @@ from .tools import (
     escape_note_tag,
     escape_shh_tags,
     first_line,
+    network_decision_missing,
     note_block,
     plain_text,
     prematch_error,
@@ -177,6 +182,22 @@ if TYPE_CHECKING:
 # Exit code of a non-interactive run (-p) whose turn ended because a gated tool call was denied: there was
 # no terminal to ask on and --yes (for Bash, --allow-bash) was not given (TurnResult status "denied").
 PERMISSION_EXIT = 4
+
+# How many calls one agent (the main agent, or each sub-agent on its own) may have refused in one turn before it
+# is stopped: the user's "no, another way" answers plus repeats of a refused call that were refused unasked. Three
+# leaves room for one honest attempt at another route after a no, and a second one after that, while a model that
+# keeps asking for what the user turned down is stopped before the user has to say no a fourth time. One is the
+# old behaviour (any no stops), and five or more lets a looping model put a long run of questions to the user.
+DENIAL_CAP = 3
+# The result of a call the user refused with "no, another way" (permissions.USER_DENIED), in our own words
+ANOTHER_WAY = ("The user refused this {tool} call. Do not try it again, and do not get the same access by another "
+               "route (another tool, a shell command, a different path to the same data, or a sub-agent). Carry on "
+               "with the task another way; if it cannot be done without this, stop and tell the user what you "
+               "needed and why.")
+REPEAT_REFUSED = ("{tool} was refused without asking: the user already refused the same call (the same tool and the "
+                  "same path or command) earlier in this turn. Do not try it again or reach it by another route; "
+                  "carry on another way, or stop and tell the user what you needed and why.")
+CAP_NOTE = " That makes {n} refused calls in this turn, so you are stopped here."
 INTERRUPTED = "[interrupted by user]"  # assistant note after a cancelled turn (recorder.INTERRUPTED is the same)
 
 MAX_REPAIRS = 2  # malformed tool calls in a row before a turn is stopped (a parse loop, not a long task)
@@ -504,6 +525,11 @@ class Agent:
         self.responses_verified = 0
         # (tool, summary, by the user) of the call denied in this turn; once set, nothing more runs
         self._denial: tuple[str, str, bool] | None = None
+        self._refusals = 0  # calls refused in this turn that the agent went on after (DENIAL_CAP)
+        self._denial_capped = False  # _denial was set because _refusals reached DENIAL_CAP
+        # (tool, real paths or command) of every call the user refused in this turn with "no, another way"; a
+        # repeat is refused unasked (_call_key). Sub-agents share their parent's set (subagent.SubAgent).
+        self.refused_calls: set[tuple] = set()
         # set on sub-agents: stop at the next step once the event is set, and let a VerificationError
         # propagate to the parent instead of handling it here
         self.cancel: threading.Event | None = None
@@ -1011,6 +1037,9 @@ class Agent:
         self._agents_started = set()
         self._protected = {}
         self._denial = None
+        self._refusals, self._denial_capped = 0, False
+        if self.depth == 0:
+            self.refused_calls.clear()  # cleared in place: the turn's sub-agents hold the same set
         self.refusal = None
         self.cancel_noticed = False  # set when this turn has said on screen that it was stopped
         self._turn_calls, self._last_doing = 0, ""
@@ -1122,6 +1151,8 @@ class Agent:
     def _denial_phrase(self, *, you: bool = False) -> str:
         """What stopped the turn: "the user denied Edit" for the model, "you denied Edit" (you=True) on screen."""
         tool, _, by_user = self._denial or ("a tool", "", True)
+        if self._denial_capped:
+            return f"{'you' if you else 'the user'} refused {DENIAL_CAP} tool calls in this turn"
         if by_user:
             return f"{'you' if you else 'the user'} denied {tool}"
         return f"{tool} was not allowed"
@@ -1136,8 +1167,54 @@ class Agent:
         self._prefetched.pop(call_id, None)
         return "skipped", f"skipped: {self._denial_phrase()} earlier in this turn"
 
-    def _denial_result(self, tool: str, reason: str) -> str:
+    def _denied(self, call: ToolCall, summary: str, reason: str) -> tuple[str, str]:
+        """The result of a call that was not allowed. The user's "no, another way" (USER_DENIED) refuses this call
+        only: the agent goes on, a repeat of it in this turn is refused unasked, and after DENIAL_CAP refusals the
+        agent stops (_refused). Anything else (the user's "stop", Esc, no terminal, a rule) ends the turn as before:
+        calls after it are skipped and, in a sub-agent, the whole batch stops."""
         if reason == USER_DENIED:
+            key = self._call_key(call)
+            if key is not None:
+                self.refused_calls.add(key)
+            return self._refused(call.name, summary, ANOTHER_WAY.format(tool=call.name))
+        self._cancel_pending()  # calls of the batch that have not started yet are skipped
+        self._denial = (call.name, summary, reason in USER_REFUSALS)
+        return "denied", self._denial_result(call.name, reason)
+
+    def _refused(self, tool: str, summary: str, text: str) -> tuple[str, str]:
+        """Count one refused call the agent may go on after; at DENIAL_CAP the agent stops here (the main agent's
+        turn ends, a sub-agent ends on its own and its siblings go on, see subagent.py)."""
+        self._refusals += 1
+        if self._refusals < DENIAL_CAP:
+            return "denied", text
+        self._cancel_pending()
+        self._denial_capped = True
+        self._denial = (tool, summary, True)
+        self.ui.warn(f"  {DENIAL_CAP} calls refused in this turn: stopping")
+        return "denied", text + CAP_NOTE.format(n=DENIAL_CAP)
+
+    def _call_key(self, call: ToolCall) -> tuple | None:
+        """What makes two calls the same for a refusal: the tool and the real paths it names (symlinks and ..
+        resolved) for the file tools, the command with its runs of blanks folded for Bash, else the arguments."""
+        args = call.arguments if isinstance(call.arguments, dict) else {}
+        if call.name in _scope.SCOPED_TOOLS:
+            try:
+                targets = _scope.call_targets(call.name, args, self.cwd)
+            except (OSError, ValueError, RuntimeError, ToolError):
+                targets = []
+            if targets:
+                return (call.name, tuple(sorted({os.path.realpath(os.path.join(self.cwd, os.fspath(t.path)))
+                                                 for t in targets})))
+        command = args.get("command")
+        if call.name == "Bash" and isinstance(command, str):
+            return (call.name, " ".join(command.split()))
+        try:
+            return (call.name, json.dumps(args, sort_keys=True, default=str))
+        except (TypeError, ValueError):
+            return None
+
+    def _denial_result(self, tool: str, reason: str) -> str:
+        if reason in USER_REFUSALS:
             return (f"The user denied {tool}. Do not retry this via other tools or sub-agents; "
                     "ask the user how to proceed.")
         return f"{tool} was not run: {reason}. Do not retry this via other tools or sub-agents."
@@ -1560,6 +1637,9 @@ class Agent:
             raise KeyboardInterrupt
         tool = self.tools[call.name]
         self.ui.set_status(IDLE)  # the permission prompt must have the terminal to itself
+        if self.refused_calls and self._call_key(call) in self.refused_calls:
+            self.ui.warn(f"  {call.name} refused without asking: the same call was refused earlier in this turn")
+            return self._refused(call.name, tool.summarize(call.arguments), REPEAT_REFUSED.format(tool=call.name))
         if call.name in WEB_TOOL_NAMES:
             return self._web_call(call)
         if call.name in MEMORY_WRITE_TOOLS and self.web_tainted and not memory_intent(self._turn_text):
@@ -1613,9 +1693,7 @@ class Agent:
                                               why=why)
         if not decision.allowed:  # an answer: a stopped batch raises KeyboardInterrupt instead (subagent.py)
             self.ui.warn(f"  {decision.reason}")
-            self._cancel_pending()  # calls of the batch that have not started yet are skipped
-            self._denial = (call.name, tool.summarize(call.arguments), decision.reason == USER_DENIED)
-            return "denied", self._denial_result(call.name, decision.reason)
+            return self._denied(call, tool.summarize(call.arguments), decision.reason)
         if self._cancelled():  # the batch may have been stopped while the user was being asked
             raise KeyboardInterrupt
         if record is not None:
@@ -1744,9 +1822,7 @@ class Agent:
                 decision = self.permissions.ask_path(call.name, t.verb, real, directory)
                 if not decision.allowed:
                     self.ui.warn(f"  {decision.reason}")
-                    self._cancel_pending()
-                    self._denial = (call.name, tool.summarize(call.arguments), decision.reason == USER_DENIED)
-                    return "denied", self._denial_result(call.name, decision.reason)
+                    return self._denied(call, tool.summarize(call.arguments), decision.reason)
                 if not self.scope.allows(real, write=t.verb == "write"):
                     grants.append((real, is_dir))
         return _scope.Access(self.scope, tuple(grants), write=call.name in _scope.WRITE_TOOLS,
@@ -1761,9 +1837,7 @@ class Agent:
         except WebDenied as d:
             self.ui.set_status(IDLE)
             self.ui.warn(f"  {d.reason}")
-            self._cancel_pending()
-            self._denial = (call.name, d.summary, d.reason == USER_DENIED)
-            return "denied", self._denial_result(call.name, d.reason)
+            return self._denied(call, d.summary, d.reason)
         self.ui.set_status(IDLE)
         secs = self.clock() - started - self.web_asked_secs  # without the time its questions waited for an answer
         if status != "ok":
@@ -2051,7 +2125,9 @@ class Agent:
                 self._record_cancelled(received, content, thought_chars)
             self.ui.flush_reply_plain()
             self.ui.ensure_newline()
-            self.ui.error(f"Backend error: {e}")
+            # a service attestation needs is down: say which, in plain words (it says nothing was sent and that
+            # the next message tries again), never as a failed check
+            self.ui.error(f"error: {e}" if isinstance(e, ChecksUnavailable) else f"Backend error: {e}", wrap=True)
             return TurnResult("backend_error", unreachable=isinstance(e, EnclaveUnreachable))
 
         self.ui.set_status(IDLE)
@@ -2341,6 +2417,11 @@ class Agent:
         failure; a Steps inside Steps would only nest what is already a flat list. May raise KeyboardInterrupt,
         leaving what the steps so far amounted to for _interrupted_call."""
         steps, problem = parse_steps(call.arguments)
+        if not problem:  # a Bash step without its network decision stops the list before anything runs
+            missing = [n for n, (name, args) in enumerate(steps, 1)
+                       if name in self.tools and network_decision_missing(self.tools[name], args)]
+            if missing:
+                problem = f"step {missing[0]} is a Bash call without network: {STEP_NETWORK_MISSING}"
         updates = step_updates(call.arguments) if not problem else []
         self.ui.set_status(IDLE)
         self.show_update(call.update)

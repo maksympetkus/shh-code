@@ -1,4 +1,4 @@
-"""The outside-path question in the agent loop: [y]es once / [n]o / [a]lways for the directory, the exact real
+"""The outside-path question in the agent loop: [y]es once / [n]o, another way / [s]top / [a]lways for the directory, the exact real
 path in the question, no answer from --yes or --allow-bash, denial without a terminal (-p), refusal of sensitive
 paths without a question, one question per path in a batch, and sub-agents sharing the same scope and prompt."""
 import os
@@ -60,7 +60,7 @@ def test_yes_once_shows_the_real_path_and_covers_only_that_call(dirs):
     assert len(asked) == 2  # asked again for the second call: "yes" was for one call only
     q = asked[0]
     assert str((out / "a.txt").resolve()) in q and "outside the directories" in q
-    assert q.endswith(f"\n  {out.resolve()}\nAllow? [y]es once / [n]o / [a]lways for this directory this session: ")
+    assert q.endswith(f"\n  {out.resolve()}\nAllow? [y]es once / [n]o, another way / [s]top / [a]lways for this directory this session: ")
     assert "OUT-A" in results(backend, 1)
     assert not agent.scope.contains(str(out.resolve()))
 
@@ -83,7 +83,7 @@ def test_always_for_a_file_adds_its_directory_and_for_a_directory_the_directory(
     proj, out = dirs
     agent, backend, _o, _e, asked = agent_with(proj, [call("LS", path="../out/deeper"), "done"], ["a"])
     agent.run_turn("list")
-    assert asked[0].endswith(f"\n  {(out / 'deeper').resolve()}\nAllow? [y]es once / [n]o / [a]lways for this "
+    assert asked[0].endswith(f"\n  {(out / 'deeper').resolve()}\nAllow? [y]es once / [n]o, another way / [s]top / [a]lways for this "
                              "directory this session: ")
     assert agent.scope.allows(str(out / "deeper" / "c.txt")) and not agent.scope.allows(str(out / "a.txt"))
 
@@ -91,7 +91,7 @@ def test_always_for_a_file_adds_its_directory_and_for_a_directory_the_directory(
 def test_no_denies_and_ends_the_turn(dirs):
     proj, out = dirs
     replies = [call("Read", path="../out/a.txt") + call("Read", path="in.txt"), "never"]
-    agent, backend, outio, errio, asked = agent_with(proj, replies, ["n"])
+    agent, backend, outio, errio, asked = agent_with(proj, replies, ["s"])
     agent.run_turn("read it")
     assert len(asked) == 1 and len(backend.requests) == 1  # the turn ended after the denial
     assert "permission denied by the user" in (outio.getvalue() + errio.getvalue())

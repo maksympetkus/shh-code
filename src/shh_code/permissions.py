@@ -2,15 +2,19 @@
 MemoryWrite, MemoryUpdate and MemoryDelete).
 
 Read, Glob, Grep and the read-only or pure helpers (LS, Git, Calc, ...) run without asking. For the gated tools
-the user answers y (this call), n (deny this call) or a (always allow this tool for the rest of
-the session; for MemoryWrite that does not cover MemoryUpdate or MemoryDelete). Without a terminal to ask on, gated
-tools are denied unless the session was started with --yes, which covers file writes and edits and the memory writes
-but never Bash or a web request, or with --allow-bash, which covers Bash.
+the user answers y (this call), n (no: refuse this call, and the agent finds another way), s (no, and stop
+everything) or a (always allow this tool for the rest of the session; for MemoryWrite that does not cover
+MemoryUpdate or MemoryDelete). Without a terminal to ask on, gated tools are denied unless the session was started
+with --yes, which covers file writes and edits and the memory writes but never Bash or a web request, or with
+--allow-bash, which covers Bash.
 
-A denial is final for the turn (agent.py): the denied call and every call after it get a result
-saying so, and the turn ends without another model round, so the model cannot try the same thing
-another way before the user has said how to go on. Without a terminal the turn ends the same way
-and the CLI exits with agent.PERMISSION_EXIT.
+"n" (USER_DENIED) refuses that one call: the model gets a result telling it not to try the same access again by
+any route and to carry on another way or explain what it needed; the turn and any other sub-agents go on
+(agent.Agent._denied, which also refuses a repeat of a refused call unasked and stops an agent after
+agent.DENIAL_CAP refusals in one turn). "s" (USER_STOPPED), Esc, an empty answer and Ctrl-D stop the turn as a
+denial always did: the denied call and every call after it get a result saying so, every sub-agent of the batch
+stops, and the turn ends without another model round. A denial without a terminal ends the turn the same way and
+the CLI exits with agent.PERMISSION_EXIT.
 
 Answers always come from the keyboard (input_fn). In voice mode speech is stopped before each question
 (before_ask) and push-to-talk only works at the REPL's own prompt, so a question can never be answered by
@@ -18,9 +22,9 @@ voice.
 
 Ctrl-C at the prompt is not an answer: KeyboardInterrupt propagates and cancels the whole turn,
 sub-agents included, for the main agent and sub-agents alike (subagent.LabelledPermissions asks on
-the main thread, where the interrupt arrives). An EOF (Ctrl-D) at the prompt counts as "no". Esc is
-different: it never stops the turn from a question, it answers "no" (escwatch.EscWatcher.ask reads the
-answer key by key for that; without the Esc watcher input_fn reads it as before).
+the main thread, where the interrupt arrives). An EOF (Ctrl-D), an empty answer and Esc at an approval question
+answer "no, and stop" (escwatch.EscWatcher.ask reads the answer key by key for that, so keys typed before the
+question appeared never answer it; without the Esc watcher input_fn reads it as before).
 
 WebSearch and WebFetch ask through ask() instead of check(): one question per outgoing query or URL, with
 "always" scoped to a (tool, backend) pair such as "WebFetch via tinfoil", and some questions (a plain http://
@@ -30,18 +34,19 @@ check(once=True) does the same for a tool call: the memory writes after web cont
 instruction file, to a file read or run outside the sandbox (sandbox.persistence_reason) or inside a .git
 directory, whatever --yes, auto mode or an earlier "always" said (agent.py).
 
-Paths outside the session's allowed directories (scope.py) are asked through ask_path(), before the tool's own
-question: [y]es once (this call only) / [n]o / [a]lways for that directory (the file's directory, or the
-directory itself) for the rest of the session, which adds it to the allowed directories. Nothing else answers
-that question: not --yes, not --allow-bash, not an earlier "always" for the tool; without a terminal the call
-is denied. Always-refused paths are never asked about (agent.py refuses them outright).
+Paths outside the session's allowed directories (scope.py) are asked through ask_path(), before the tool's own question:
+[y]es once (this call only) / [n]o, another way / [s]top / [a]lways for that directory (the file's directory, or the
+directory itself) for the rest of the session, which adds it to the allowed directories. Nothing else answers that
+question: not --yes, not --allow-bash, not an earlier "always" for the tool; without a terminal the call is denied.
+Always-refused paths are never asked about (agent.py refuses them outright).
 
 Bash runs in the OS sandbox (sandbox.py; agent._bash_decision) and has two questions of its own, both through
 ask(): a command that asks for the network ("always" for "Bash with network" this session; --yes and
 --allow-bash never answer it; sandbox.network_default skips it, except in auto mode), and a command to run
 outside the sandbox (sandbox: false, or any command when the sandbox cannot start here), asked for that very call
-with [y]es / [n]o only: nothing else answers it, not --yes, not --allow-bash, not any "always", and without a
-terminal it is denied. --no-sandbox (or sandbox.enabled false) leaves only the usual Bash question.
+with [y]es / [n]o, another way / [s]top only: nothing else answers it, not --yes, not --allow-bash, not any
+"always", and without a terminal it is denied. --no-sandbox (or sandbox.enabled false) leaves only the usual Bash
+question.
 
 What a question is about (its detail: a Write, Edit or MultiEdit preview, a Bash command, a web query) is written
 to the terminal just before the question (_show_detail). A Write, Edit or MultiEdit detail may come as a
@@ -56,11 +61,11 @@ pass for a \\, so a Bash command and the Write, Edit and MultiEdit previews (pla
 naming the lines whose end could mislead (preview.whitespace_note: an allow-list rule for Bash and shell-like files).
 
 The question line itself holds no model text at all: only our own words and the tool's name, which comes from our
-registry ("Allow Write? [y]es / [n]o / [a]lways for Write: "). What the call is about in full (the tool's summary
-uncut) is written on its own line just above the question (_show_about): escaped onto one line after our own lead
-"call: " (preview.ABOUT_LEAD) at column 0, where no detail row starts with that lead, and wrapped with continuation
-markers, so a long path is shown whole and never shortened. A Bash question with its `  $ ...` detail has no such
-line: the detail shows the whole command already. ask_path names the directory an "always" would allow in its
+registry ("Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "). What the call is about in full (the
+tool's summary uncut) is written on its own line just above the question (_show_about): escaped onto one line after our
+own lead "call: " (preview.ABOUT_LEAD) at column 0, where no detail row starts with that lead, and wrapped with
+continuation markers, so a long path is shown whole and never shortened. A Bash question with its `  $ ...` detail has
+no such line: the detail shows the whole command already. ask_path names the directory an "always" would allow in its
 detail. A question of our own text that a very narrow terminal wraps can only wrap our own words.
 
 The main agent's AskUser questions (askuser.py) go through ask_user(): the same detail-then-question path and Esc
@@ -93,7 +98,12 @@ GATED_TOOLS = frozenset(t.name for t in [*TOOLS.values(), *SAFE_TOOLS.values(), 
 
 
 BASH = "Bash"
-USER_DENIED = "permission denied by the user"
+USER_DENIED = "permission denied by the user"  # "n": this call only; the agent carries on another way
+USER_STOPPED = "permission denied by the user, who stopped the turn"  # "s", Esc, Enter alone, Ctrl-D: stop everything
+USER_REFUSALS = frozenset({USER_DENIED, USER_STOPPED})
+ESC = "\x1b"  # what Permissions._answer returns for Esc
+NO_OTHER_WAY = "[n]o, another way"
+STOP_ALL = "[s]top"
 APPROVED_BY_USER = "allowed by the user"  # the user said yes to this very call
 AUTO_APPROVED = "allowed by auto mode"
 BASH_NO_TERMINAL = ("permission denied: no terminal to ask the user on and --allow-bash was not given (--yes does not "
@@ -196,7 +206,8 @@ class Permissions:
             except Exception:  # noqa: BLE001 - a speech problem must never decide a permission
                 pass
         name = tool_label(tool)
-        choices = "[y]es / [n]o" if once else f"[y]es / [n]o / [a]lways for {name}"
+        choices = (f"[y]es / {NO_OTHER_WAY} / {STOP_ALL}" if once
+                   else f"[y]es / {NO_OTHER_WAY} / {STOP_ALL} / [a]lways for {name}")
         who = f"[{asker}] " if _ASKER.fullmatch(asker) else ""
         # the question holds our own words and the tool's name only; the summary (model text) goes above it, whole,
         # except for Bash with a command shown: its `  $ ...` detail already shows the whole command, faithfully
@@ -207,14 +218,15 @@ class Permissions:
             try:
                 answer = self._answer(prompt)
             except EOFError:
-                return Decision(False, USER_DENIED)
+                return Decision(False, USER_STOPPED)
             if answer in ("y", "yes"):
                 return Decision(True, APPROVED_BY_USER)
             if not once and answer in ("a", "always"):
                 self.always.add(tool)  # this tool only: MemoryWrite 'always' does not cover MemoryDelete
                 return Decision(True, "always allowed this session")
-            if answer in ("n", "no", ""):
-                return Decision(False, USER_DENIED)
+            refusal = _refusal(answer)
+            if refusal:
+                return Decision(False, refusal)
 
     def _show_detail(self, detail: str, *, guard: bool = True) -> str:
         """Write what the question is about to the terminal, before the question, and return "" (or, if it
@@ -287,12 +299,12 @@ class Permissions:
         "no"; otherwise the watcher, if any, lets go of the terminal while input_fn reads the answer."""
         watcher = escwatch.current()
         if watcher is not None and self.input_fn is prompt_input:
-            answer = watcher.ask(question)
+            answer = watcher.ask(question, esc=ESC)
         else:
             with escwatch.paused():
                 answer = self.input_fn(question)
-        if "\x1b" in answer:  # an Esc that reached the answer some other way: also "no"
-            return "n"
+        if ESC in answer:  # a lone Esc, or one that reached the answer some other way
+            return ESC
         return answer.strip().lower()
 
     def ask(self, scope: str, detail: str, question: str, *, always_ok: bool = True,
@@ -303,7 +315,8 @@ class Permissions:
         "always" for this scope earlier in the session, and without a terminal the call is denied.
         always_ok=False: the user must answer this very call; "always" is not offered and an earlier "always"
         does not count. `no_terminal`: the denial reason without a terminal (default: the web tools' one).
-        `denial`: whether a no denies a call (subagent.LabelledPermissions then stops its batch); unused here.
+        `denial`: whether a no denies a call. Then the question offers [s]top as well, as check() does; otherwise
+        (agent.Agent._settle_created's "Keep it?") a plain no, Esc or an empty answer all mean no.
         Raises KeyboardInterrupt on Ctrl-C like check()."""
         with self.lock:
             # --yes (auto_yes) is deliberately not consulted: every outgoing web query or URL is the user's own
@@ -322,20 +335,26 @@ class Permissions:
                     self.before_ask()
                 except Exception:  # noqa: BLE001 - a speech problem must never decide a permission
                     pass
-            choices = f"[y]es / [n]o / [a]lways for {scope} this session" if always_ok else "[y]es / [n]o"
+            no = f"{NO_OTHER_WAY} / {STOP_ALL}" if denial else "[n]o"
+            choices = f"[y]es / {no} / [a]lways for {scope} this session" if always_ok else f"[y]es / {no}"
             prompt = self._show_detail(detail) + self._encodable(f"{question} {choices}: ")
             while True:
                 try:
                     answer = self._answer(prompt)
                 except EOFError:
-                    return Decision(False, USER_DENIED)
+                    return Decision(False, USER_STOPPED if denial else USER_DENIED)
                 if answer in ("y", "yes"):
                     return Decision(True, APPROVED_BY_USER)
                 if always_ok and answer in ("a", "always"):
                     self.always.add(scope)
                     return Decision(True, "always allowed this session")
-                if answer in ("n", "no", ""):
-                    return Decision(False, USER_DENIED)
+                if not denial:
+                    if answer in ("n", "no", "", ESC):
+                        return Decision(False, USER_DENIED)
+                    continue
+                refusal = _refusal(answer)
+                if refusal:
+                    return Decision(False, refusal)
 
     def choose(self, detail: str, question: str, options: tuple[tuple[str, str, str], ...], default: str) -> str:
         """A question with more answers than yes and no (a blocked web request: retry, skip, skip all).
@@ -357,7 +376,7 @@ class Permissions:
                     answer = self._answer(prompt)
                 except EOFError:
                     return default
-                if answer in ("", "n", "no"):  # Esc reads as "n"
+                if answer in ("", "n", "no", ESC):
                     return default
                 for key, word, _label in options:
                     if answer in (key, word):
@@ -418,13 +437,13 @@ class Permissions:
                       f"commands still cannot write there):\n  {sanitize_line(str(directory))}")
             # the directory (model text) is shown whole in the detail; the question holds our own words only
             prompt = self._show_detail(detail) + self._encodable(
-                f"Allow{' ' + who.rstrip() if who else ''}? [y]es once / [n]o / [a]lways for this directory this "
-                "session: ")
+                f"Allow{' ' + who.rstrip() if who else ''}? [y]es once / {NO_OTHER_WAY} / {STOP_ALL} / [a]lways for "
+                "this directory this session: ")
             while True:
                 try:
                     answer = self._answer(prompt)
                 except EOFError:
-                    return Decision(False, USER_DENIED)
+                    return Decision(False, USER_STOPPED)
                 if answer in ("y", "yes"):
                     return Decision(True, "allowed by the user for this call")
                 if answer in ("a", "always"):
@@ -432,8 +451,19 @@ class Permissions:
                         self.scope.grant(directory, write=write)
                     return Decision(True, f"{directory} allowed for the rest of the session "
                                           f"({'reading and writing' if write else 'reading'}, file tools only)")
-                if answer in ("n", "no", ""):
-                    return Decision(False, USER_DENIED)
+                refusal = _refusal(answer)
+                if refusal:
+                    return Decision(False, refusal)
+
+
+def _refusal(answer: str) -> str:
+    """The refusal an approval answer gives ("" for none): "n" refuses this call only (USER_DENIED); "s", Esc and
+    an empty answer stop everything (USER_STOPPED), as any no did before "n" let the agent go on."""
+    if answer in ("n", "no"):
+        return USER_DENIED
+    if answer in ("s", "stop", "", ESC):
+        return USER_STOPPED
+    return ""
 
 
 def auto_summary(*, on: bool, code: bool, memory_writes: bool, sealed: bool, web: bool, auto_yes: bool = False,

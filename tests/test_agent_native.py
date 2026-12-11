@@ -100,9 +100,9 @@ def test_native_calls_not_run_when_verification_fails(tmp_path):
 def test_native_denied_and_bad_calls_are_reported(tmp_path):
     agent, b, out = make(tmp_path, [
         ("", [{"id": "x", "name": "Nope", "arguments": "{}"}, {"id": "y", "name": "Read", "arguments": "not json"},
-              tc("Bash", "b1", command="rm -rf /")], None),
+              tc("Bash", "b1", network=False, command="rm -rf /")], None),
         ("ok", [], None),
-    ], answers=["n"])
+    ], answers=["s"])
     assert agent.run_turn("go").status == "denied"  # a denial ends the turn: no second request
     assert len(b.requests) == 1
     tools = [m for m in agent.history if m["role"] == "tool"]

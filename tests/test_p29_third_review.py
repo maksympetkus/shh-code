@@ -198,7 +198,7 @@ def test_an_outside_path_is_shown_on_one_line(tmp_path):
     shown = perms.out.getvalue()
     no_row_starts_like_ours(shown)
     assert "  /srv/a\\n↪ b\\n/c.txt\n" in shown and shown.endswith("\n  /srv/a\\n↪ b\\n\n")
-    assert asked == ["Allow? [y]es once / [n]o / [a]lways for this directory this session: "]
+    assert asked == ["Allow? [y]es once / [n]o, another way / [s]top / [a]lways for this directory this session: "]
 
 
 # ---------------------------------------------------------------- nits
@@ -215,7 +215,7 @@ LONG = "Write(" + "deep/" * 40 + "\u202e" + "dir/" * 10 + "file.txt)"
 def test_a_long_summary_is_shown_whole_above_a_question_of_our_own(enc):
     perms, asked = plain_perms(80, enc)
     perms.check("Write", LONG, "")
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
     shown = shown_by(perms)
     whole = "".join(r.removeprefix(preview.PLAIN_CONT if enc is None else preview.PLAIN_CONT_ASCII)
                     for r in shown.split("\n"))
@@ -239,7 +239,7 @@ def test_a_wrapped_summary_never_cuts_an_escape():
 def test_a_short_question_holds_our_words_only():
     perms, asked = plain_perms(80)
     perms.check("Write", "Write(a.txt)", "")
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
     assert perms.out.getvalue() == "call: Write(a.txt)\n"
 
 
@@ -247,7 +247,7 @@ def test_the_outside_path_question_leaves_the_directory_to_the_line_above():
     real = Path("/" + "long/" * 40 + "f.txt")
     perms, asked = plain_perms(80)
     perms.ask_path("Write", "write", real, real.parent)
-    assert asked == ["Allow? [y]es once / [n]o / [a]lways for this directory this session: "]
+    assert asked == ["Allow? [y]es once / [n]o, another way / [s]top / [a]lways for this directory this session: "]
     rows = perms.out.getvalue().split("\n")[:-1]
     logical = "\n".join(rows).replace("\n" + preview.PLAIN_CONT, "").split("\n")
     assert logical[-1] == f"  {real.parent}" and logical[1] == f"  {real}"

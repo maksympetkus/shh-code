@@ -30,7 +30,7 @@ def test_a_finished_first_sub_agent_keeps_its_report_after_ctrl_c(tmp_path):
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")])],
         "job one": [("report one", [])],
-        "job two": [("", [tc("Bash", "b1", command="touch x")])],
+        "job two": [("", [tc("Bash", "b1", network=False, command="touch x")])],
     }, answers=answer)
     assert agent.run_turn("go").status == "cancelled"
     res = tool_results(agent, True)
@@ -46,7 +46,7 @@ def test_a_queued_sub_agent_that_never_started_is_not_reported_as_started(tmp_pa
     agent, b, out, prompts = make(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one"),
                      tc("Agent", "a2", description="two", prompt="job two")])],
-        "job one": [("", [tc("Bash", "b1", command="touch x")])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="touch x")])],
         "job two": [("report two", [])],
     }, answers=answer)
     b.reattest_every_request = True  # one sub-agent at a time: the second waits in the queue

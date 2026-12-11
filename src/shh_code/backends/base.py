@@ -87,6 +87,21 @@ class EnclaveUnreachable(BackendError):
         self.timed_out = timed_out
 
 
+class ChecksUnavailable(BackendError):
+    """No enclave host for the model could be checked, because a third-party service its attestation needs
+    (AMD's KDS, Intel's PCS, NVIDIA's NRAS, GitHub) did not answer, or still answered that it is down (HTTP 429
+    or 5xx) after the retries. No check failed, so this is not a verification failure, but nothing was sent to
+    any host either: a host that was not checked is never used. The next attestation starts over from scratch.
+    `lead` says which service is down and that nothing was sent ("couldn't verify M: AMD's certificate service
+    (kdsintf.amd.com) is not answering (HTTP 500), so nothing was sent"), in our own words only (nothing from a
+    service's reply); str() adds that the next message tries again, for the REPL. `model_text` is the lead."""
+
+    def __init__(self, lead: str) -> None:
+        super().__init__(f"{lead}; your next message tries again.")
+        self.lead = lead
+        self.model_text = f"{lead}."
+
+
 class TransportError(BackendError):
     """The request did not get through, for reasons that say nothing about the enclave: the network broke, a
     timeout passed before the reply's headers came, or the provider's front end answered 502/503/504 without

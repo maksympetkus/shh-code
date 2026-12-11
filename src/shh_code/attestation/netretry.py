@@ -5,7 +5,7 @@ DCAP collateral (PCS), GitHub (or Tinfoil's GitHub proxy), the Sigstore TUF repo
 attestation endpoint. Any of them can drop a connection or answer 429/5xx for a moment, and a one-off
 blip should not end the run. fetch() therefore tries a request up to three times, waiting 0.5 s and then
 1.5 s, but only when no answer arrived at all (the connection could not be made) or the answer was
-"busy" (429, 5xx). Everything else is returned or raised after the first try: a 4xx other than 429 is
+"busy" (429, 500, 502, 503, 504). Everything else is returned or raised after the first try: a 4xx other than 429 is
 an answer, a reply that started and then broke off is suspicious, a TLS certificate that does not verify
 is interference, and anything the caller then rejects (bad signature, wrong nonce, mismatched
 measurement) is a verification failure that is never retried.
@@ -29,25 +29,38 @@ RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 # started answering is not in here on purpose
 TRANSIENT_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError)
 
-# answers that mean "busy or not reachable just now" once fetch() has run out of tries: rate limited, or a
-# gateway or proxy in front of the service could not reach it (a 500 is the service failing, not busy)
-BUSY_STATUSES = frozenset({429, 502, 503, 504})
+# A third-party collateral service (AMD KDS, Intel PCS and its certificate host, NVIDIA NRAS and its JWKS,
+# GitHub and Tinfoil's GitHub proxy) that still answers one of these once fetch() has run out of tries is
+# down or overloaded: the check that needed it could not be made, which is not the same as the check
+# failing. A 500 is in here on purpose: when AMD's KDS answered 500 for every product and the CRL (December
+# 2026) it said nothing about the enclave being checked. Any other status (a 4xx but 429) is an answer and
+# stays a failure. Used only for those services, never for an enclave's own answers: the backend classifies
+# the attestation fetch and inference replies itself (backends/tinfoil.py), and an enclave that answers 500
+# stays a hard stop there.
+UNAVAILABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 
 
 class Unanswered:
     """Mixin for the errors of the services an attestation asks (GitHub, AMD KDS, NVIDIA NRAS, Intel PCS):
-    `network` is True only when every failure behind the error was an unreachable or busy answer (no
-    connection, a timeout, BUSY_STATUSES), never a certificate that does not verify or a reply that is wrong.
-    Only the backend's search for a host on a newer release reads it, to pass over a host it could not
-    check; it never softens a failure of the first host."""
+    `network` is True only when every failure behind the error was no answer or an unavailable one (no
+    connection, a timeout, UNAVAILABLE_STATUSES), never a certificate that does not verify or a reply that is
+    wrong. `service` names the service in plain words ("AMD's certificate service (kdsintf.amd.com)") and
+    `detail` says in our own words what it did ("HTTP 500", "no answer in time"); both are only set with
+    `network`. The backend reads them to treat the host as one it could not check: it moves on to the next
+    host, which has to pass every check in full, and nothing is ever sent to a host that was not checked."""
 
-    def __init__(self, *args: object, network: bool = False) -> None:
+    def __init__(self, *args: object, network: bool = False, service: str | None = None,
+                 detail: str | None = None) -> None:
         super().__init__(*args)
         self.network = network
+        self.service = service if network else None
+        self.detail = detail if network else None
 
 
-def busy(status: int) -> bool:
-    return status in BUSY_STATUSES
+def unavailable(status: int) -> bool:
+    """Whether a third-party collateral service's final HTTP status means it is down or busy (see
+    UNAVAILABLE_STATUSES). Never asked about an enclave's own answer."""
+    return status in UNAVAILABLE_STATUSES
 
 
 def no_answer(e: BaseException) -> bool:

@@ -372,7 +372,10 @@ def test_a_sub_agents_keep_it_no_is_not_a_denial():
     sub = LabelledPermissions(inner, "general#1", UI(out=io.StringIO(), err=io.StringIO(), color=False), main, batch)
     assert not sub.ask("a file created by a command", "  x", "Keep it?", always_ok=False, denial=False).allowed
     assert batch.denied is None and not batch.cancel.is_set()
-    assert not sub.ask("WebSearch", "  q", "Search?").allowed  # any other question still stops the batch
+    assert not sub.ask("WebSearch", "  q", "Search?").allowed  # "no, another way": the batch goes on
+    assert batch.denied is None and not batch.cancel.is_set()
+    inner.input_fn = lambda q: "s"
+    assert not sub.ask("WebSearch", "  q", "Search?").allowed  # "stop" at any other question stops the batch
     assert batch.denied is not None and batch.cancel.is_set()
 
 

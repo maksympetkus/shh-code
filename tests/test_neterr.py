@@ -46,12 +46,12 @@ def _blocked(request):
     raise httpx.ProxyError("403 Forbidden", request=request)
 
 
-def test_attestation_services_name_the_host_not_the_class(monkeypatch):
+def test_attestation_services_name_the_host_not_the_class(monkeypatch, no_snapshot):
     monkeypatch.setattr("shh_code.attestation.netretry.sleep", lambda s: None)
     http = httpx.Client(transport=httpx.MockTransport(_blocked))
-    svc = tfa.Services(http=http, now=0.0)
+    svc = tfa.Services(http=http, now=lambda: 1791244800.0)  # 2026-10-06
     with pytest.raises(SnpError) as e:
-        svc.amd_chain("Turin")
+        svc.amd_crl("Turin")
     assert str(e.value) == ("couldn't reach AMD KDS (kdsintf.amd.com): blocked by the network or a proxy; in an sbx "
                             "sandbox, allow it on the host with `sbx policy allow network kdsintf.amd.com` "
                             "(docs/network.md lists every host shh-code needs)")

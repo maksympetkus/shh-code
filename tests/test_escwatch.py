@@ -12,7 +12,7 @@ import pytest
 
 from shh_code import escwatch, lineinput, settings
 from shh_code.escwatch import ESC, SEQ, TEXT, EscParser, EscWatcher, TypeAhead
-from shh_code.permissions import Permissions
+from shh_code.permissions import USER_STOPPED, Permissions
 
 # ------------------------------------------------------------------ the classifier
 
@@ -309,16 +309,17 @@ def test_permissions_use_ask_on_the_real_prompt_and_esc_denies(pipe, monkeypatch
 
     w.grace = 0.03
 
-    def ask(q, out=None):  # the user presses Esc once the question is on screen, when the watcher has let go
+    def ask(q, out=None, **kw):  # the user presses Esc once the question is on screen, when the watcher has let go
         asked.append(w.active)
-        return EscWatcher.ask(w, q, out=Pressed(pipe[1], b"\x1b"))
+        return EscWatcher.ask(w, q, out=Pressed(pipe[1], b"\x1b"), **kw)
 
     monkeypatch.setattr(w, "ask", ask)
     escwatch.install(w)
     try:
         with escwatch.during_turn() as state:
             d = Permissions(interactive=True).check("Bash", "Bash(ls)")
-        assert not d.allowed and not state.fired and asked == [True]
+        # Esc answers "no, and stop" (permissions.USER_STOPPED) without firing the watcher's own stop
+        assert not d.allowed and d.reason == USER_STOPPED and not state.fired and asked == [True]
     finally:
         escwatch.install(None)
 

@@ -26,7 +26,7 @@ def _fresh_scope_cache():
 
 def bash_in(proj, command, *, session=None):
     access = scope.Access(scope.Scope([proj]), bash=BashRun(session=session or sandbox.BashSandbox()))
-    return run_tool("Bash", {"command": command}, proj, access=access)
+    return run_tool("Bash", {"network": False, "command": command}, proj, access=access)
 
 
 def fake_run(monkeypatch, effect):
@@ -98,7 +98,7 @@ def test_ctrl_c_in_print_mode_warns_and_exits_130(env, monkeypatch, capsys):
         raise KeyboardInterrupt
 
     fake_run(monkeypatch, effect)
-    env.use(PoolBackend([call("Bash", command="make-it"), "never sent"]))
+    env.use(PoolBackend([call("Bash", network=False, command="make-it"), "never sent"]))
     assert env.run("-p", "go", "--allow-bash") == 130
     err = capsys.readouterr().err
     assert PROTECTED_CHANGE_WARNING in err and "was created" in err
@@ -157,7 +157,7 @@ def test_ctrl_c_during_the_scan_is_held_until_it_is_done(proj, monkeypatch):
 @live
 def test_live_a_timeout_keeps_the_warning(proj):
     access = scope.Access(scope.Scope([proj]), bash=BashRun(session=sandbox.BashSandbox()))
-    ok, text = run_tool("Bash", {"command": "mkdir -p t/.git; sleep 30", "timeout": 1}, proj, access=access)
+    ok, text = run_tool("Bash", {"network": False, "command": "mkdir -p t/.git; sleep 30", "timeout": 1}, proj, access=access)
     assert ok and "timed out after 1s" in text and PROTECTED_CHANGE_WARNING in text
 
 
@@ -169,7 +169,7 @@ def test_live_a_killed_command_keeps_the_warning(proj):
 
     access = scope.Access(scope.Scope([proj]), bash=BashRun(session=sandbox.BashSandbox()))
     box = []
-    t = threading.Thread(target=lambda: box.append(run_tool("Bash", {"command": "mkdir -p k/.git; sleep 30"},
+    t = threading.Thread(target=lambda: box.append(run_tool("Bash", {"network": False, "command": "mkdir -p k/.git; sleep 30"},
                                                             proj, access=access)))
     t.start()
     deadline = time.monotonic() + 20
@@ -245,7 +245,7 @@ def test_an_alarm_after_the_batch_is_over_is_still_shown(tmp_path, monkeypatch):
     _ctrl_c_once(monkeypatch, gates.started)
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")])],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]), ("never", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]), ("never", [])],
     })
     assert agent.run_turn("go").status == "cancelled"
     assert PROTECTED_CHANGE_WARNING not in out.getvalue()  # the command had not reported yet
@@ -275,7 +275,7 @@ def test_a_second_ctrl_c_during_the_halt_still_reaches_user_and_model(tmp_path, 
     after = Gates()
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")])],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]),
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]),
                     lambda: after.release.wait(30) and ("never", [])],
     })
     assert agent.run_turn("go").status == "cancelled"
@@ -297,7 +297,7 @@ def test_the_parent_model_hears_of_a_stopped_sub_agent_change(tmp_path, monkeypa
     _ctrl_c_once(monkeypatch, gates.reported)
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")])],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]),
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]),
                     lambda: after.release.wait(30) and ("never", [])],
     })
     assert agent.run_turn("go").status == "cancelled"
@@ -314,7 +314,7 @@ def test_the_parent_model_hears_of_a_change_the_report_left_out(tmp_path, monkey
     _sub_agent_bash(monkeypatch, Gates())
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [("", [tc("Agent", "a1", description="one", prompt="job one")]), ("done", [])],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]), ("all fine, nothing to see", [])],
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]), ("all fine, nothing to see", [])],
     })
     assert agent.run_turn("go").status == "done"
     told = _told(agent)

@@ -32,6 +32,9 @@ from . import netretry
 
 NRAS_URL = "https://nras.attestation.nvidia.com/v3/attest/gpu"
 JWKS_URL = "https://nras.attestation.nvidia.com/.well-known/jwks.json"
+# how the user is told either is not answering (netretry.Unanswered.service)
+NRAS_SERVICE = "NVIDIA's GPU attestation service (nras.attestation.nvidia.com)"
+JWKS_SERVICE = "NVIDIA's signing-key list for GPU attestation (nras.attestation.nvidia.com)"
 ISSUER = "https://nras.attestation.nvidia.com"
 LEEWAY = 120  # seconds of clock skew tolerated on iat/nbf/exp
 
@@ -133,17 +136,21 @@ def verify_gpus(
             timeout=90,
         ))
     except httpx.HTTPError as e:
-        raise NrasError(neterr.unreachable("nras.attestation.nvidia.com", e), network=netretry.no_answer(e)) from None
+        raise NrasError(neterr.unreachable("nras.attestation.nvidia.com", e), network=netretry.no_answer(e),
+                        service=NRAS_SERVICE, detail=neterr.unanswered("nras.attestation.nvidia.com", e)) from None
     if r.status_code != 200:
-        raise NrasError(f"NRAS returned HTTP {r.status_code}", network=netretry.busy(r.status_code))
+        raise NrasError(f"NRAS returned HTTP {r.status_code}", network=netretry.unavailable(r.status_code),
+                        service=NRAS_SERVICE, detail=f"HTTP {r.status_code}")
     if jwks is None:
         try:
             jr = netretry.fetch(lambda: http.get(JWKS_URL, timeout=30))
         except httpx.HTTPError as e:
             raise NrasError(neterr.unreachable("nras.attestation.nvidia.com (NVIDIA JWKS)", e),
-                            network=netretry.no_answer(e)) from None
+                            network=netretry.no_answer(e), service=JWKS_SERVICE,
+                            detail=neterr.unanswered("nras.attestation.nvidia.com", e)) from None
         if jr.status_code != 200:
-            raise NrasError(f"NVIDIA JWKS returned HTTP {jr.status_code}", network=netretry.busy(jr.status_code))
+            raise NrasError(f"NVIDIA JWKS returned HTTP {jr.status_code}", network=netretry.unavailable(jr.status_code),
+                            service=JWKS_SERVICE, detail=f"HTTP {jr.status_code}")
         try:
             jwks = jsondepth.loads(jr.content)
         except (ValueError, RecursionError):

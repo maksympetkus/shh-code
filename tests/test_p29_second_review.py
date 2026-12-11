@@ -29,7 +29,7 @@ def term(monkeypatch):
     monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=None: os.terminal_size((100, 24)))
 
 
-ANSWER = "Allow Write? [y]es / [n]o / [a]lways for Write: "
+ANSWER = "Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "
 
 
 # ---------------------------------------------------------------- MUST-FIX 1: default-ignorable code points
@@ -214,7 +214,7 @@ def test_plain_detail_rows_never_start_with_content(detail):
                 logical.append(r)
             assert worst_width(r) <= 69, r
         assert logical == [*firsts, "call: Edit(f)"]
-        assert asked == ["Allow Edit? [y]es / [n]o / [a]lways for Edit: "]
+        assert asked == ["Allow Edit? [y]es / [n]o, another way / [s]top / [a]lways for Edit: "]
 
 
 def test_a_latin1_terminal_is_still_asked(term, tmp_path, monkeypatch):
@@ -226,7 +226,7 @@ def test_a_latin1_terminal_is_still_asked(term, tmp_path, monkeypatch):
     perms.out.flush()
     shown = perms.out.buffer.getvalue().decode("iso8859-1")
     assert shown == "  (1 line to jé.txt)\n  : \\u65e5\\u672c\ncall: Write(jé\\u65e5.txt)\n"
-    assert asked == ["Allow Write? [y]es / [n]o / [a]lways for Write: "]
+    assert asked == ["Allow Write? [y]es / [n]o, another way / [s]top / [a]lways for Write: "]
 
 
 # ---------------------------------------------------------------- SHOULD-FIX 5: one character budget

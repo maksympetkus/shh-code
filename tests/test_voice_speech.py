@@ -307,7 +307,7 @@ def test_permission_prompt_stops_speech_and_reads_the_keyboard(tmp_path):
     log = []
     first = "I will write the file now. " + call("Write", path="out.txt", content="x")
     agent, backend, fake, _ = speaking_agent(tmp_path, [first, "Okay, I left it."], per_chunk=True)
-    agent.permissions.input_fn = lambda question: (log.append(("asked", question)), "n")[1]
+    agent.permissions.input_fn = lambda question: (log.append(("asked", question)), "s")[1]
     agent.permissions.before_ask = lambda: log.append(("stop",))
     result = agent.run_turn("write it")
     assert result.status == "denied"

@@ -21,6 +21,7 @@ Everything shh-code saves lives in one directory, `~/.shh`:
   memory/                       0700  user.vcm and <project hash>.vcm (0600)
   state/                        0700  release_floors.json (+ .lines.json): rollback floors (0600)
     github_cache.json           0600  GitHub's release replies, reused for 10 minutes
+    collateral.json             0600  AMD's CRLs and Intel's DCAP collateral, reused within their signed windows
     searx-instances.json        0600  the public SearXNG list from searx.space, kept a day
     searx-good.json             0600  public SearXNG instances that answered searches
 ```

@@ -59,6 +59,13 @@ def unreachable(host: str, e: BaseException) -> str:
     return f"couldn't reach {host}: {reason(e)}{allow_hint(host, e)}"
 
 
+def unanswered(host: str, e: BaseException) -> str:
+    """Why a service gave no answer, for a check that could not be made: reason() plus, behind an sbx sandbox's
+    proxy that refused the tunnel, the allow_hint() for `host` ("blocked by the network or a proxy; in an sbx
+    sandbox, allow it ...")."""
+    return reason(e) + allow_hint(host, e)
+
+
 def allow_hint(host: str, e: BaseException) -> str:
     """For a proxy that refused the tunnel with 403 (an sbx sandbox's policy), what to allow: "; in an sbx
     sandbox, allow it on the host with `sbx policy allow network <host>` (docs/network.md lists every host)".

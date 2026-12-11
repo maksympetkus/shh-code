@@ -1,9 +1,11 @@
 """PTY check of the outside-path question with the real repl(), Agent, Permissions and StatusLine and the slow
 offline backend of test_pty_esc.py (screen rebuilt with pyte). Offline.
 
-- a Read of a file outside the project shows the exact real path and [y]es once / [n]o / [a]lways for its
-  directory; "a" lets it run and the next Read there is not asked again; /add-dir lists the new directory.
-- "n" denies it, nothing of the file reaches the screen, and the prompt works on."""
+- a Read of a file outside the project shows the exact real path and [y]es once / [n]o, another way / [s]top /
+  [a]lways for its directory; "a" lets it run and the next Read there is not asked again; /add-dir lists the new
+  directory.
+- "n" refuses it, nothing of the file reaches the screen, and the model goes on (its next reply is shown).
+- "s" refuses it and stops the turn; the prompt works on."""
 import os
 import re
 import sys
@@ -105,7 +107,7 @@ def test_always_for_the_directory(term):
     term.pump(question_shown(term))
     screen = term.squashed()  # the detail lines carry the temp path and may wrap anywhere
     for shown in ["Read wants to read a path outside the directories this session may use",
-                  os.path.join(term.outside, "a.txt"), "[y]es once / [n]o / [a]lways for this directory this session",
+                  os.path.join(term.outside, "a.txt"), "[y]es once / [n]o, another way / [s]top / [a]lways for this directory this session",
                   "[a]lways lets the file tools read (not change) files in this directory for the rest of the session",
                   f"(Bash commands still cannot write there):  {term.outside}  Allow?"]:
         assert shown.replace(" ", "") in screen, shown
@@ -123,11 +125,23 @@ def test_always_for_the_directory(term):
     assert term.outside + " (read)" in listing  # the line may wrap
 
 
-def test_no_denies(term):
+def test_no_refuses_and_the_model_goes_on(term):
     term.send("readout\r")
     term.pump(question_shown(term))
     term.send("n\r")
     term.pump(lambda s: "denied" in s.lower())
+    term.pump(lambda s: "AFTER-TOOL" in s)  # the model got the refusal as its result and replied
+    term.pump(lambda s: s.rstrip().endswith("\n\n›"))
+    assert "OUTSIDE-CONTENT" not in term.text() and "Stopped:" not in term.text()
+    term.send("ok then\r")
+    term.pump(lambda s: "QUICK-THEN" in s)
+
+
+def test_stop_ends_the_turn(term):
+    term.send("readout\r")
+    term.pump(question_shown(term))
+    term.send("s\r")
+    term.pump(lambda s: "Stopped:" in s)
     term.pump(lambda s: s.rstrip().endswith("\n\n›"))
     assert "OUTSIDE-CONTENT" not in term.text() and "AFTER-TOOL" not in term.text()
     term.send("ok then\r")

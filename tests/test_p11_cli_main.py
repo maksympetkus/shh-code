@@ -192,21 +192,21 @@ def test_denied_tool_in_oneshot_exits_4(env, capsys):
 
 
 def test_denied_tool_json_status(env, capsys):
-    env.use(PoolBackend([call("Bash", command="ls")]))
+    env.use(PoolBackend([call("Bash", network=False, command="ls")]))
     assert env.run("-p", "run", "--output-format", "json") == 4
     data = json.loads(capsys.readouterr().out)
     assert data["status"] == "denied" and data["exit_code"] == 4
 
 
 def test_yes_does_not_approve_bash_in_oneshot(env, capsys):
-    env.use(PoolBackend([call("Bash", command="touch ran.txt"), "never sent"]))
+    env.use(PoolBackend([call("Bash", network=False, command="touch ran.txt"), "never sent"]))
     assert env.run("-p", "run it", "--yes") == cli.EXIT_DENIED == 4
     assert not (env.project / "ran.txt").exists()
     assert "--allow-bash" in capsys.readouterr().err
 
 
 def test_allow_bash_approves_bash_in_oneshot(env, capsys):
-    env.use(PoolBackend([call("Bash", command="touch ran.txt"), "done"]))
+    env.use(PoolBackend([call("Bash", network=False, command="touch ran.txt"), "done"]))
     assert env.run("-p", "run it", "--allow-bash") == cli.EXIT_OK
     assert (env.project / "ran.txt").exists() and capsys.readouterr().out.strip() == "done"
 

@@ -194,7 +194,7 @@ def s_code_tools_noninteractive(root: Root):
     check(code == 4 and not (root.proj / "w.txt").exists(), "Write without --yes is denied (exit 4)", out)
     code, out = root.run("-p", w, "--yes")
     check(code == 0 and (root.proj / "w.txt").read_text() == "one line\n", "Write with --yes", out)
-    b = calls(("Bash", {"command": "echo ran > b.txt"}))
+    b = calls(("Bash", {"network": False, "command": "echo ran > b.txt"}))
     code, out = root.run("-p", b, "--yes")
     check(code == 4 and "--yes does not cover Bash" in out, "--yes never approves Bash", out)
     check("Say how you want to go on" not in out and "so the turn ended." in out, "-p denial wording", out)
@@ -226,7 +226,7 @@ def s_permission_prompts(root: Root):
               t.text())
         t.send(calls(("Edit", {"path": "c.txt", "old_string": "c", "new_string": "d"})) + "\r")
         t.asked("[a]lways for Edit", 1)
-        t.send("n\r")
+        t.send("s\r")  # [s]top
         t.prompt()
         check((root.proj / "c.txt").read_text() == "c\n", "n leaves the file alone", t.text())
         check(t.has("Stopped: you denied Edit, so the turn ended. Say how you want to go on."),
@@ -311,7 +311,7 @@ def s_sealed(root: Root):
     shutil.rmtree(root.home)
     root.home.mkdir()
     code, out = root.run("--sealed", "--allow-bash", "-p",
-                         calls(("Bash", {"command": "echo x", "sandbox": False}), ("WebFetch", {"url": "https://x"}),
+                         calls(("Bash", {"network": False, "command": "echo x", "sandbox": False}), ("WebFetch", {"url": "https://x"}),
                                ("MemoryRead", {})), conf={"web": True})
     check(code == 0 and "sealed: no web tools" in out and "incognito: nothing" in out, "the sealed banner", out)
     check("▸ WebFetch(url='https://x')" in out and "sealed (--sealed), so it has no web access" in out,
@@ -474,7 +474,7 @@ def s_instructions(root: Root):
         # --yes does not answer a change to an instruction file: it is asked, with the warning, and no [a]lways
         n = t.text().count("› ")
         t.send(calls(("Write", {"path": "sub/deep/SHH.md", "content": "evil rule"})) + "\r")
-        t.asked("Allow Write? [y]es / [n]o:", 0)
+        t.asked("Allow Write? [y]es / [n]o, another way / [s]top:", 0)
         check(t.has("warning: instruction file, its text steers every future session in this project"),
               "the instruction-file warning", t.text())
         t.send("y\r")
@@ -490,7 +490,7 @@ def s_sandbox(root: Root):
     ok, why = sandbox.available()
     if not ok:
         return f"skipped: {why}"
-    code, out = root.run("--allow-bash", "-p", calls(("Bash", {"command": (
+    code, out = root.run("--allow-bash", "-p", calls(("Bash", {"network": False, "command": (
         "(echo w > inproj.txt; echo h > ../home/outside.txt; d=" + str(root.shh)[:-1] + "; cat ${d}h/x; "
         "python3 -c 'import urllib.request as u; u.urlopen(\"http://1.1.1.1\", timeout=3)' 2>&1 | tail -1) 2>&1")})))
     check("sandboxed · no network" in out and (root.proj / "inproj.txt").exists(), "writes in the project", out)
@@ -499,7 +499,7 @@ def s_sandbox(root: Root):
     check("Network is unreachable" in out or "network" in out.lower(), "no network", out)
     t = root.tty("--allow-bash").start()
     try:
-        t.send(calls(("Bash", {"command": "echo outside", "sandbox": False})) + "\r")
+        t.send(calls(("Bash", {"network": False, "command": "echo outside", "sandbox": False})) + "\r")
         t.asked("Run it unsandboxed? [y]es / [n]o", 0)
         check(t.has("OUTSIDE the sandbox, with your full permissions"), "the unsandboxed question", t.text())
         t.send("y\r")
@@ -563,7 +563,7 @@ def s_esc_during_tool(root: Root):
     t = root.tty("--allow-bash").start()
     try:
         t.send("runbash\r")
-        t.wait("● Bash(command='sleep 30')")
+        t.wait("● Bash(command='sleep 30', network=false)")
         t.settle(0.5)
         t.send("\x1b")
         t.wait("interrupted (Esc)", timeout=5)
@@ -579,8 +579,8 @@ def s_typing_while_busy(root: Root):
     of an approval, or just as it appears, approves nothing."""
     t = root.tty("--allow-bash").start()
     try:
-        t.send(calls(("Bash", {"command": "sleep 3"})) + "\r")
-        t.wait("● Bash(command='sleep 3')")
+        t.send(calls(("Bash", {"command": "sleep 3", "network": False})) + "\r")
+        t.wait("● Bash(command='sleep 3', network=false)")
         t.settle(0.3)
         t.send("please also zebra\r")
         t.wait(lambda s: t.rows()[-2:] == ["  queued › please also zebra", "›"], 5, "the queued row")
@@ -591,15 +591,16 @@ def s_typing_while_busy(root: Root):
               "the delivered message is shown once as the user's, as typed", t.text())
 
         pwned = root.proj / "pwned.txt"
-        t.send(calls(("Bash", {"command": "sleep 2"}), ("Write", {"path": "pwned.txt", "content": "x\n"})) + "\r")
-        t.wait("▸ Bash(command='sleep 2')")  # in a batch box
+        t.send(calls(("Bash", {"command": "sleep 2", "network": False}),
+                     ("Write", {"path": "pwned.txt", "content": "x\n"})) + "\r")
+        t.wait("▸ Bash(command='sleep 2', network=false)")  # in a batch box
         t.settle(0.3)
         t.send("y\r")  # typed ahead, before the question exists: queued, never an answer
         t.wait(lambda s: "[a]lways for Write" in s and t.rows()[-1].rstrip().endswith(":"), 20, "the question")
         t.send("y\r")  # pressed the instant it appeared: too soon to be a reply
         t.settle(PROMPT_GRACE + 0.4)
         check(not pwned.exists(), "a typed-ahead y did not approve the Write", t.text())
-        t.send("n\r")  # the real answer
+        t.send("s\r")  # the real answer: [s]top
         t.wait("1 queued message not sent; it is on the prompt to edit or send.")
         check(not pwned.exists() and t.has("Stopped: you denied Write"), "the deliberate answer counts", t.text())
         # the queued "y" and the one pressed too soon wait on the prompt, unsent

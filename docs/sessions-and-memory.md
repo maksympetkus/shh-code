@@ -80,6 +80,7 @@ Bash is different. It refuses commands that name shh-code's home: its actual pat
 - settings.json is read but never written, so `/model` and `/effort` changes last only for the run.
 - The release floors that catch a rollback (see [What is verified](attestation.md#what-is-verified)) are read from `release_floors.json`, so a rollback below what an earlier run verified is still refused, but what this run verifies is kept in memory and the file is never written.
 - GitHub's release lookups and the list of public SearXNG instances are kept in memory only, never in `~/.shh/state`.
+- AMD's and Intel's revocation lists and TCB data (the attestation collateral) are neither read from nor written to `~/.shh/state/collateral.json`: the run uses the snapshot that ships with shh-code and what it fetches, in memory ([Saved collateral](attestation.md#saved-collateral)). A normal run keeps them in that file, which shows that this install attested AMD or Intel machines and which Intel platform types, but nothing about models, prompts or replies.
 - The prompt-cache salt is a random one held in memory for this run instead of being derived from the `cache_secret` file (which is neither read nor created).
 - Sigstore's TUF trust root, normally cached in your data and cache directories, goes to a private temporary directory (under the system temp directory, not your home) that is created when a Tinfoil enclave is first verified and deleted when the program exits. If the process is killed outright, with SIGKILL say, or crashes, that directory stays behind in the temp directory until a later incognito or `--sealed` run removes it, once it is an hour old, or the system clears it. The TUF client also buffers each download in an anonymous temporary file in the system temp directory, which is gone as soon as it is closed.
 - Voice uses speech models only if they are already downloaded and pass their checksum, and downloads nothing.
@@ -112,8 +113,8 @@ What still leaves the machine:
 | `api.github.com` | the latest release of the enclave's code and platform repositories |
 | `github-proxy.tinfoil.sh` | the same lookup, only when api.github.com cannot be reached |
 | `tuf-repo-cdn.sigstore.dev` | Sigstore's trust root, refreshed once per run |
-| `kdsintf.amd.com` | AMD KDS, the certificate chain for an SEV-SNP enclave |
-| `api.trustedservices.intel.com`, `certificates.trustedservices.intel.com` | Intel's DCAP collateral for a TDX enclave, straight from Intel (PCS v4 and the root CA CRL); the requests name only the platform type (FMSPC) and PCK CA, never the quote, and the quote is verified locally with dcap-qvl |
+| `kdsintf.amd.com` | AMD KDS, the CRL for an SEV-SNP enclave's processor family, when the shipped copy needs its daily refresh or has expired (the certificate chain ships with shh-code) |
+| `api.trustedservices.intel.com`, `certificates.trustedservices.intel.com` | Intel's DCAP collateral for a TDX enclave, straight from Intel (PCS v4 and the root CA CRL), when the shipped copy needs its daily refresh or has expired; the requests name only the platform type (FMSPC) and PCK CA, never the quote, and the quote is verified locally with dcap-qvl |
 | `nras.attestation.nvidia.com` | NVIDIA NRAS, which checks the GPU evidence |
 
 What `--sealed` cannot promise:
@@ -147,7 +148,7 @@ At the start of a conversation the model gets an index of titles and ids (at mos
 
 The system prompt itself never mentions a memory, which keeps it identical from run to run and lets the prompt cache do its job. The banner shows how many there are, for example `memory    3 user · 5 project`.
 
-`MemoryRead` runs without asking and is available to sub-agents as well. Only the main agent gets `MemoryWrite`, `MemoryUpdate` and `MemoryDelete`; sub-agents are never offered them and are refused if they try. Each model write asks you first and shows exactly what would be stored and in which scope (an update shows a diff): `[y]es`, `[n]o`, or `[a]lways`, which allows that one tool for the rest of the session. Saying always to `MemoryWrite` does not let the model update or delete memories unasked; those tools ask separately. A denial ends the turn like any other.
+`MemoryRead` runs without asking and is available to sub-agents as well. Only the main agent gets `MemoryWrite`, `MemoryUpdate` and `MemoryDelete`; sub-agents are never offered them and are refused if they try. Each model write asks you first and shows exactly what would be stored and in which scope (an update shows a diff): `[y]es`, `[n]o, another way`, `[s]top`, or `[a]lways`, which allows that one tool for the rest of the session. Saying always to `MemoryWrite` does not let the model update or delete memories unasked; those tools ask separately. A no works as for any other tool: `n` refuses this write and the model goes on without it, `s` ends the turn (see [Denials](sandbox.md#denials)).
 
 The reason for asking every time is that a memory outlives the conversation. If a file or a web page the model read contained instructions, and the model saved them, they would come back in every future session of the project, a prompt injection that persists. Seeing each write before it happens is the cheapest defence against that. With `-p` and no terminal there is nobody to ask, so memory writes are denied (and the run exits 4) unless you pass `--yes`, and once web content has entered the conversation even `--yes` does not allow them (see [Quarantine](web.md#quarantine)).
 

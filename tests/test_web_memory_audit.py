@@ -90,7 +90,7 @@ def _session(tmp_path, agent):
 def test_audit_record_and_session_log(tmp_path):
     agent, model, fake, prompts, _ = make(tmp_path, {
         "go": [("", [fetch("c1"), tc("WebSearch", "c2", query="tabs vs spaces", question="which?")]),
-               ("done", [])]}, answers=["y", "n"])
+               ("done", [])]}, answers=["y", "s"])
     st = _session(tmp_path, agent)
     assert agent.run_turn("go").status == "denied"
     audit = agent.recorder.audits[-1]
@@ -169,7 +169,7 @@ def test_memory_write_after_web_is_asked_every_time_without_always(tmp_path):
     assert agent.run_turn("remember that too").status == "done"
     # "a" is no answer to this question: it is asked again (the text to save is already on screen above it)
     assert len(prompts) == 3 and prompts[0].endswith("\n" + prompts[1]) and prompts[1].startswith("Allow ")
-    assert all(p.endswith("[y]es / [n]o: ") for p in prompts)
+    assert all(p.endswith("[y]es / [n]o, another way / [s]top: ") for p in prompts)
     assert "[a]lways" not in prompts[0] and len(memory.store.all()) == 2
 
 

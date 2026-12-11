@@ -39,14 +39,17 @@ def _no_retry_sleep(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_release_floors():
-    """The rollback floors live for the whole process; each test starts without any."""
-    from shh_code.attestation import ghcache, provenance, releasefloor
+    """The rollback floors (and the GitHub and collateral caches) live for the whole process; each test starts
+    without any. The bundled collateral snapshot stays in place; collateral.bundled replaces it where needed."""
+    from shh_code.attestation import collateral, ghcache, provenance, releasefloor
     releasefloor.reset()
     ghcache.reset()
+    collateral.reset()
     provenance.reset_rate_limit()
     yield
     releasefloor.reset()
     ghcache.reset()
+    collateral.reset()
     provenance.reset_rate_limit()
 
 
@@ -154,3 +157,11 @@ def fixed_price_table(monkeypatch):
     monkeypatch.setattr(pricing, "PII_FILTER_PER_CALL", 0.005)
     monkeypatch.setattr(pricing, "PRICES_CHECKED", "2026-10-09")
     monkeypatch.setattr(pricing, "stale_note", lambda today=None: "")
+
+
+@pytest.fixture
+def no_snapshot(monkeypatch):
+    """Attest without the collateral snapshot that ships with shh-code (attestation/bundled_collateral.py), so a
+    test sees only what its fake issuer serves and what it saved itself."""
+    from shh_code.attestation import collateral
+    monkeypatch.setattr(collateral, "bundled", lambda: {})

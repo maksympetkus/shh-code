@@ -268,7 +268,7 @@ def test_a_withdrawn_release_is_asked_through_the_backends_policy():
 
     policy = WithdrawnPolicy()
     web = WebAccess(Routing(), withdrawn=policy)
-    assert web.backends._enclave_options == {"withdrawn": policy.decide}
+    assert web.backends._enclave_options == {"withdrawn": policy.decide, "stale": policy.decide_stale}
     asked = []
     policy.asker = lambda text: asked.append(text) or False
     doc, nonce = load()

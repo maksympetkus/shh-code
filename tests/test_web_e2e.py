@@ -121,7 +121,7 @@ def test_tinfoil_search_is_asked_sealed_quarantined_and_audited(tmp_path, wire):
 
 
 def test_denied_search_sends_nothing(tmp_path, wire):
-    agent, *_ = agent_for(tmp_path, wire, {"go": [("", [search("c1", "secret project")])]}, answers=["n"])
+    agent, *_ = agent_for(tmp_path, wire, {"go": [("", [search("c1", "secret project")])]}, answers=["s"])
     assert agent.run_turn("go").status == "denied"
     assert wire.requests == [] and wire.attests == []
     assert "The user denied WebSearch" in tool_results(agent)[0]

@@ -117,7 +117,7 @@ def test_the_word_is_escaped_and_short():
 
 def test_the_bash_tool_refuses_with_the_new_message(tmp_path):
     access = scope.Access(scope.Scope([tmp_path]), bash=BashRun(sandboxed=False))
-    ok, out = run_tool("Bash", {"command": COMMENTED}, tmp_path, access=access)
+    ok, out = run_tool("Bash", {"network": False, "command": COMMENTED}, tmp_path, access=access)
     assert not ok and out.startswith("refused: 'TINFOIL_API_KEY' appears in a comment line.")
     assert not (tmp_path / "ran").exists()
 

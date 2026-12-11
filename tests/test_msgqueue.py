@@ -296,12 +296,26 @@ class Pressed(Out):
         super().write(s)
 
 
+def _stale_question(p):
+    """The expired-collateral question exactly as the CLI asks it (cli._ask_withdrawn_with's ask_stale)."""
+    from types import SimpleNamespace
+
+    from shh_code.attestation.collateral import Stale
+    from shh_code.backends.tinfoil import WithdrawnPolicy
+    from shh_code.cli import _ask_withdrawn_with
+
+    backend = SimpleNamespace(withdrawn=WithdrawnPolicy())
+    _ask_withdrawn_with(backend, p)
+    return backend.withdrawn.decide_stale(Stale("amd-crl/Turin", "AMD's list", "AMD", "risk", "list", 0, 3 * 86400))
+
+
 def _kinds():
     return {
         "tool approval": (lambda p: p.check("Bash", "Bash(rm x)").allowed, b"n\r"),
         "web question": (lambda p: p.ask("web", "query", "Send this search?").allowed, b"n\r"),
         "new release line": (lambda p: p.ask("new release line", "line", "Accept?", always_ok=False).allowed, b"\r"),
         "withdrawn release": (lambda p: p.ask("withdrawn release", "w", "Use it?", always_ok=False).allowed, b"\r"),
+        "expired revocation data": (_stale_question, b"\r"),
         "blocked-fetch retry": (lambda p: p.choose("blocked", "Retry?", (("r", "retry", "[r]etry"),
                                                                          ("s", "skip", "[s]kip")), "skip") == "retry",
                                 b"\r"),
@@ -314,7 +328,7 @@ def _kinds():
 def test_typed_ahead_y_or_enter_never_answers_any_question(pipe, monkeypatch, kind, early):
     ask, late = _kinds()[kind]
     w = watcher(pipe)
-    monkeypatch.setattr(w, "ask", lambda q, out=None: EscWatcher.ask(w, q, out=Pressed(pipe[1], early, late)))
+    monkeypatch.setattr(w, "ask", lambda q, out=None, **kw: EscWatcher.ask(w, q, out=Pressed(pipe[1], early, late), **kw))
     escwatch.install(w)
     try:
         with escwatch.during_turn():
@@ -330,7 +344,7 @@ def test_typed_ahead_y_or_enter_never_answers_any_question(pipe, monkeypatch, ki
 
 def test_a_fresh_y_after_the_question_is_shown_still_approves(pipe, monkeypatch):
     w = watcher(pipe)
-    monkeypatch.setattr(w, "ask", lambda q, out=None: EscWatcher.ask(w, q, out=Pressed(pipe[1], b"n\r", b"y\r")))
+    monkeypatch.setattr(w, "ask", lambda q, out=None, **kw: EscWatcher.ask(w, q, out=Pressed(pipe[1], b"n\r", b"y\r"), **kw))
     escwatch.install(w)
     try:
         with escwatch.during_turn():
@@ -342,7 +356,7 @@ def test_a_fresh_y_after_the_question_is_shown_still_approves(pipe, monkeypatch)
 def test_queued_text_is_never_read_by_a_question(pipe, monkeypatch):
     w = watcher(pipe)
     w.queue.add("y")
-    monkeypatch.setattr(w, "ask", lambda q, out=None: EscWatcher.ask(w, q, out=Pressed(pipe[1], b"", b"\r")))
+    monkeypatch.setattr(w, "ask", lambda q, out=None, **kw: EscWatcher.ask(w, q, out=Pressed(pipe[1], b"", b"\r"), **kw))
     escwatch.install(w)
     try:
         with escwatch.during_turn():

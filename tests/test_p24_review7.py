@@ -36,7 +36,7 @@ def _straggler(tmp_path, monkeypatch, native, extra=None):
     done = ("next done", []) if native else "next done"
     agent, b, out, _ = make_sub(tmp_path, {
         "go": [first, done],
-        "job one": [("", [tc("Bash", "b1", command="make-a-hook")]) if native else emu("Bash", command="make-a-hook"),
+        "job one": [("", [tc("Bash", "b1", network=False, command="make-a-hook")]) if native else emu("Bash", network=False, command="make-a-hook"),
                     ("never", [])],
         **{k: [done] for k in extra or ()},
     }, native=native)
