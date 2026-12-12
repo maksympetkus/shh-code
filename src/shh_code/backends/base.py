@@ -569,6 +569,13 @@ class Backend(ABC):
     def drop_session(self) -> None:  # noqa: B027 - optional hook, a no-op unless overridden
         """Forget the current attestation so the next request re-attests first."""
 
+    def ensure_session(self) -> None:  # noqa: B027 - optional hook, a no-op unless overridden
+        """Attest again now, in full, if the next request would attest first (the session was dropped after a
+        failure, or is past its maximum age); raises like that attestation would (VerificationError,
+        ChecksUnavailable, ...) and sends nothing. kept.py calls it before asking about kept sub-agents, so the
+        question only comes once the enclave has been verified afresh. Default: nothing to do, the next request
+        attests as it always does."""
+
     def start_over(self, model: str) -> None:  # noqa: B027 - optional hook, a no-op unless overridden
         """Make the next attestation of `model` try every host again, forgetting which ones failed earlier in
         this run (/attest, and after no host could be reached). Never relaxes a check."""

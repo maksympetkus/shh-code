@@ -37,7 +37,8 @@ If saving fails during a run (the disk is full, for instance), saving stops for 
 ### What a session holds
 
 - The messages exactly as they are re-sent to the model: your prompts (the first one carries the date line the agent adds), the assistant's replies and tool calls, and the tool results. The system prompt is not stored; it is rebuilt when you resume.
-- For each sub-agent, the report the main agent received, with its label, type, description, status and token counts. The sub-agent's own transcript is not kept.
+- For each sub-agent, the report the main agent received, with its label, type, description, status and token counts. Apart from what follows, the sub-agent's own transcript is not kept.
+- Each sub-agent that was stopped mid-task and kept for resuming (see [Kept sub-agents](usage.md#kept-sub-agents-and-resuming-them)): its conversation up to its last verified reply, its todo list, the tools it used, the files it read and changed, its label, type, model, settings, prompt and the `Agent` call it answers. It is written as soon as the sub-agent stops, in its own encrypted record, and a later record says when it was resumed or dropped, so a session loaded with `-c` or `/resume` offers only those still waiting. `sessions show` lists them. Sessions from before this record existed hold only the reports, so a sub-agent stopped in one of them cannot be resumed; its prompt is still in the main agent's `Agent` call.
 - Token usage per turn, overall and per agent.
 - A turn stopped with Ctrl-C or by a denial is saved too, ending in an `[interrupted by user]` or `[stopped: …]` note, with every open tool call closed by a result, so a resumed conversation picks up from a well-formed point and the model does not resume the stale request on its own.
 - Compactions (the summary and how many messages it replaced) and `/model` switches with the new model's attestation facts.

@@ -3,7 +3,8 @@
 What goes in, per turn:
   * every message the agent will re-send on the next request (user, assistant, tool results), exactly as it
     sits in the history; the system prompt is not stored, it is rebuilt on resume;
-  * for each sub-agent, the report the main agent received (not the sub-agent's own transcript);
+  * for each sub-agent, the report the main agent received (not the sub-agent's own transcript, except for one
+    stopped mid-task and kept for resuming: see kept_change);
   * the turn's token usage;
   * an audit record: which backend, model and attested enclave answered, the code release or signing
     address, platform, GPU count, whether strict per-response verification held, and when; plus the turn's
@@ -13,7 +14,8 @@ What goes in, per turn:
 Besides turns, it records compactions (record_compaction: the summary and the kept messages, so a resumed
 session continues from exactly the compacted history), /model switches (model_switch: which model and
 enclave took over) and changes to the saved memories (memory_change: id, scope, action and who made it, not
-the text), all also listed in /audit.
+the text), all also listed in /audit; and sub-agents stopped mid-task that were kept for resuming, with their
+conversations (kept_change: kept.py), and when they are dropped or resumed.
 
 Nothing is created until a turn ends with a reply from the model, so starting shh-code and quitting, or
 a first request that fails (a bad API key, say), leaves no file; the audit records of turns that ended
@@ -396,6 +398,16 @@ class SessionRecorder:
         if self.incognito or self.failed:
             return
         self._unsaved.append(rec)
+        if self.writer is not None:
+            self._write_now(None)
+
+    def kept_change(self, record: dict) -> None:
+        """Call when a sub-agent stopped mid-task was kept, or a kept one dropped (kept.py): the "kept_agent"
+        record, written at once when the session file exists, otherwise with the first saved turn; nothing in
+        incognito or sealed runs, where they live in memory only."""
+        if self.incognito or self.failed:
+            return
+        self._unsaved.append(dict(record))
         if self.writer is not None:
             self._write_now(None)
 

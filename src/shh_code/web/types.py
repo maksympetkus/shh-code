@@ -16,6 +16,11 @@ class WebError(Exception):
     # True when a request had already gone out before this failure (a refusal on a redirect hop): the model is
     # then not told "refused before anything was sent"
     sent = False
+    # set by localfetch when an https request failed before any answer came back: refused or reset, a TLS
+    # handshake or certificate error, or a timeout while connecting. A short fixed reason of ours ("connection
+    # refused", "TLS handshake failed", ...); the tool layer falls back from an upgraded http:// URL to plain
+    # http only on such a failure (webtools._fetch_from_here), and only when `sent` is False
+    https_failed = ""
 
     def __init__(self, message: str = "", *, kind: str | None = None, sent: bool = False) -> None:
         super().__init__(message)

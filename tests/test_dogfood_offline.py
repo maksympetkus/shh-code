@@ -297,6 +297,35 @@ def s_web(root: Root):
         check(t.has("verified 3 responses"), "the quarantined reader's reply is verified too", t.text())
     finally:
         t.close()
+    # an http:// URL fetched from this machine is asked about as https first; plain http only after https failed
+    t = root.tty("--web-fetch", "local", conf={"web": True, "web_tls_fail": ["https://plain.example/"]}).start()
+    try:
+        t.send(calls(("WebFetch", {"url": "http://plain.example/", "prompt": "what"})) + "\r")
+        t.asked("Fetch this page?", 0)
+        check(t.has("url: https://plain.example/, upgraded from http://plain.example/"),
+              "the question shows the https URL it was upgraded to", t.text())
+        t.send("a\r")
+        t.asked("Fetch it over plain http?", 0)
+        check(t.has("local fetches approved for this session; sites see your IP address unless you use a VPN."),
+              "the first always says what it means", t.text())
+        check(t.has("https failed: TLS handshake failed.") and t.has("this is asked every time"),
+              "the plain-http question says why, and that it is asked every time", t.text())
+        check("[a]lways" not in t.rows()[-1], "no always for plain http", t.text())
+        t.send("y\r")
+        t.prompt()
+        t.say(calls(("WebFetch", {"url": "http://other.example/", "prompt": "what"})))
+        check(t.text().count("Fetch this page?") == 1, "always covers the next upgraded fetch", t.text())
+        t.send(calls(("WebFetch", {"url": "http://plain.example/", "prompt": "what"})) + "\r")
+        t.asked("Fetch it over plain http?", 1)  # always never covers plain http
+        t.send("n\r")
+        t.prompt()
+        t.send("/audit\r")
+        t.wait(lambda s: t.has("upgraded to https, which failed (TLS handshake failed); plain http approved")
+               and t.has("plain http denied") and t.has("upgraded to https · 2 sources"), 20,
+               "/audit says upgraded or fell back")
+        t.prompt()
+    finally:
+        t.close()
     s = calls(("WebSearch", {"query": "q"}))
     _, out = root.run("--no-web", "-p", s, conf={"web": True})
     check("WebSearch is not available: web access is off" in out, "--no-web", out)

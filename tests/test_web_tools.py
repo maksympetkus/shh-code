@@ -11,6 +11,8 @@ from shh_code.subagent import SubAgent
 from shh_code.web.types import EnclaveUnverified, FetchedPage, WebBlocked, WebError
 from shh_code.web.webtools import (
     INCOGNITO_LINE,
+    LOCAL_ALWAYS_NOTE,
+    LOCAL_FETCH_SCOPE,
     SEES_LOCAL_FETCH,
     SEES_TINFOIL_SEARCH,
     WEB_RESULT_OPEN,
@@ -18,6 +20,14 @@ from shh_code.web.webtools import (
     WebAccess,
 )
 from web_fakes import FakeWeb, Model, emu, make, tc, tool_results
+
+
+def tls_failure(host="plain.example"):
+    """A WebError as localfetch raises it when the https handshake fails (WebError.https_failed set)."""
+    e = WebError(f"the TLS handshake with {host} failed (WRONG_VERSION_NUMBER), so nothing was sent",
+                 kind="TLS failure")
+    e.https_failed = "TLS handshake failed"
+    return e
 
 
 def search(cid, query="tinfoil enclaves", question="what are they?", **kw):
@@ -114,17 +124,19 @@ def test_always_is_scoped_per_tool_and_backend(tmp_path):
 
 
 def test_always_for_local_fetch_does_not_cover_plain_http(tmp_path):
-    routing = Routing(fetch="local")
+    fake = FakeWeb(local_errors={"https://plain.example/": tls_failure()})
     agent, model, fake, prompts, _ = make(tmp_path, {
         "go": [("", [fetch("c1"), fetch("c2", url="http://plain.example/"), fetch("c3", url="https://b.example/"),
                      fetch("c4", url="http://plain.example/")]), ("done", [])]},
-        routing=routing, answers=["a", "y", "y"])
+        routing=Routing(fetch="local"), fake=fake, answers=["a", "y", "y"])
     assert agent.run_turn("go").status == "done"
-    assert len(prompts) == 3  # c1 (always), c2 (http: asked), c3 covered, c4 (http: asked again)
+    # c1 (always); c2 upgraded (covered), https fails, plain http asked; c3 covered; c4 the same as c2
+    assert len(prompts) == 3
     assert "[a]lways" not in prompts[1] and prompts[1].endswith("[y]es / [n]o, another way / [s]top: ")
     assert "plain http://" in prompts[1] and f"who sees it: {SEES_LOCAL_FETCH}" in prompts[0]
-    assert [(s[1], s[2]) for s in fake.sent] == [("https://example.org/", False), ("http://plain.example/", True),
-                                                 ("https://b.example/", False), ("http://plain.example/", True)]
+    assert [(s[1], s[2]) for s in fake.sent] == [
+        ("https://example.org/", False), ("https://plain.example/", False), ("http://plain.example/", True),
+        ("https://b.example/", False), ("https://plain.example/", False), ("http://plain.example/", True)]
 
 
 def test_no_terminal_denies_even_with_yes(tmp_path):
@@ -157,7 +169,16 @@ def test_yes_with_a_terminal_still_asks_and_always_still_counts(tmp_path):
 def test_yes_does_not_cover_plain_http_from_this_machine(tmp_path):
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url="http://plain.example/")])]},
                                           routing=Routing(fetch="local"), interactive=False, auto_yes=True)
-    assert agent.run_turn("go").status == "denied" and fake.sent == []
+    assert agent.run_turn("go").status == "denied" and fake.sent == []  # not even the https attempt
+    assert "--yes does not approve web requests" in tool_results(agent)[0]
+    # with an "always" for local fetches the https attempt goes, and plain http is still denied without a terminal
+    fake = FakeWeb(local_errors={"https://plain.example/": tls_failure()})
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url="http://plain.example/")])]},
+                                          routing=Routing(fetch="local"), fake=fake, interactive=False,
+                                          auto_yes=True)
+    agent.permissions.always.add(LOCAL_FETCH_SCOPE)
+    assert agent.run_turn("go").status == "denied" and prompts == []
+    assert fake.sent == [("local_fetch", "https://plain.example/", False)]
     assert "--yes does not cover it" in tool_results(agent)[0]
 
 
@@ -248,7 +269,8 @@ def test_fallback_is_asked_separately_and_a_no_stops(tmp_path):
         "Fall back to fetching the page directly from this machine?\n"
         "  url: https://example.org/\n"
         "  who sees it: the site sees the URL and your IP; your DNS resolver sees the host name and your IP\n"
-        "Fetch it from this machine? [y]es / [n]o, another way / [s]top: ")
+        "Fetch it from this machine? [y]es / [n]o, another way / [s]top / [a]lways for WebFetch from this machine "
+        "this session: ")
     entry = agent.web_log[0]
     assert entry["fallback"]["approved"] is False and entry["status"] == "denied"
 
@@ -429,13 +451,13 @@ def test_yes_never_approves_the_local_fallback(tmp_path):
     assert "fallback" not in entry and "--yes" in entry["error"] and "no terminal" in entry["error"]
 
 
-def test_yes_with_a_terminal_still_asks_for_the_fallback_and_always_is_not_offered(tmp_path):
+def test_yes_with_a_terminal_still_asks_for_the_fallback(tmp_path):
     fake = FakeWeb(tinfoil_fetch_error=WebError("timeout"))
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("", [fetch("c2")]), ("done", [])]},
-                                          fake=fake, auto_yes=True, answers=["a", "y", "y"])
+                                          fake=fake, auto_yes=True, answers=["y", "y", "y", "y"])
     assert agent.run_turn("go").status == "done"
-    # "a" is not an answer to this question, so it is asked again; the second fetch asks again too
-    assert len(prompts) == 3 and all("local fallback" not in p or "[a]lways" not in p for p in prompts)
+    # --yes answers none of them: Tinfoil and the fallback, for each fetch
+    assert len(prompts) == 4 and sum("Fall back to fetching" in p for p in prompts) == 2
     assert fake.sent == [("local_fetch", "https://example.org/", False)] * 2
 
 
@@ -512,8 +534,7 @@ def test_redirect_to_another_host_is_asked_again_with_the_new_url(tmp_path):
     assert len(prompts) == 2
     assert "https://example.org/ redirects to another site" in prompts[1]
     assert "url: https://elsewhere.example/page" in prompts[1] and SEES_LOCAL_FETCH in prompts[1]
-    assert prompts[1].endswith("Follow the redirect and fetch this page? "
-                               "[y]es / [n]o, another way / [s]top / [a]lways for WebFetch via local this session: ")
+    assert prompts[1].endswith("Follow the redirect and fetch this page? [y]es / [n]o, another way / [s]top: ")
     assert [s[1] for s in fake.sent] == ["https://example.org/", "https://elsewhere.example/page"]
     assert agent.web_log[0]["redirects"] == [{"url": "https://elsewhere.example/page", "approved": True}]
 
@@ -527,11 +548,13 @@ def test_a_no_to_the_redirect_sends_nothing_to_the_new_host(tmp_path):
     assert agent.web_log[0]["status"] == "denied" and agent.web_log[0]["redirects"][0]["approved"] is False
 
 
-def test_always_for_local_fetch_covers_the_redirect_but_not_in_the_fallback(tmp_path):
+def test_always_for_local_fetch_does_not_cover_a_redirect_elsewhere(tmp_path):
     fake = Redirecting({"https://example.org/": "https://elsewhere.example/page"})
-    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=fake,
-                                          routing=Routing(fetch="local"), answers=["a"])
-    assert agent.run_turn("go").status == "done" and len(prompts) == 1
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("", [fetch("c2")]),
+                                                            ("done", [])]}, fake=fake,
+                                          routing=Routing(fetch="local"), answers=["a", "y", "y"])
+    assert agent.run_turn("go").status == "done" and len(prompts) == 3  # c1, its redirect; c2's redirect again
+    assert all("redirects to another site" in p and "[a]lways" not in p for p in prompts[1:])
     fake = Redirecting({"https://example.org/": "https://elsewhere.example/page"},
                        tinfoil_fetch_error=WebError("timeout"))
     agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=fake,
@@ -655,3 +678,216 @@ def test_the_fallback_asks_proxy_dns_once_per_host(tmp_path):
     assert agent.run_turn("go").status == "done"
     assert len(prompts) == 3  # Tinfoil, the local fallback, then proxy DNS for example.org once
     assert "Fall back" in prompts[1] and "can't be resolved" in prompts[2]
+
+
+# ------------------------------------------------------------------ http:// upgraded to https:// from this machine
+
+PLAIN = "http://plain.example/doc"
+UPGRADED = "https://plain.example/doc"
+
+
+def test_http_is_upgraded_and_no_http_request_is_sent(tmp_path):
+    page = FetchedPage(UPGRADED, UPGRADED, "text/html", "hello")
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)]), ("done", [])]},
+                                            fake=FakeWeb(page=page), routing=Routing(fetch="local"))
+    assert agent.run_turn("go").status == "done"
+    assert len(prompts) == 1
+    assert prompts[0] == (
+        "WebFetch from this machine (local fetcher)\n"
+        f"  url: {UPGRADED}, upgraded from {PLAIN}\n"
+        f"  who sees it: {SEES_LOCAL_FETCH}\n"
+        "Fetch this page? [y]es / [n]o, another way / [s]top / [a]lways for WebFetch from this machine this session: ")
+    assert fake.sent == [("local_fetch", UPGRADED, False)]  # https only, never allow_http
+    result = tool_results(agent)[0]
+    assert result.startswith(f"[fetched over https: {UPGRADED} (upgraded from {PLAIN})]\n{WEB_RESULT_OPEN}")
+    entry = agent.web_log[0]
+    assert entry["upgrade"] == {"from": PLAIN, "to": UPGRADED, "outcome": "upgraded"}
+    assert entry["sources"][0] == UPGRADED
+    from shh_code.web.webtools import format_web
+    assert "upgraded to https ·" in format_web(entry) and "failed" not in format_web(entry)
+
+
+def test_an_https_404_is_returned_without_a_fallback(tmp_path):
+    e = WebError("HTTP 404 from plain.example", kind="http status 404", sent=True)
+    fake = FakeWeb(local_errors={UPGRADED: e})
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)]), ("done", [])]},
+                                            fake=fake, routing=Routing(fetch="local"))
+    assert agent.run_turn("go").status == "done"
+    assert len(prompts) == 1 and fake.sent == [("local_fetch", UPGRADED, False)]
+    assert "web request failed: http status 404" in tool_results(agent)[0]
+    assert agent.web_log[0]["upgrade"]["outcome"] == "https failed, no fallback"
+
+
+@pytest.mark.parametrize("failure, reason", [
+    (tls_failure(), "TLS handshake failed"),
+    (None, "connection refused"),  # a FirewallBlocked of the GENERIC kind, as localfetch.connection_cut gives
+])
+def test_an_https_failure_asks_about_plain_http_and_a_yes_fetches_it(tmp_path, failure, reason):
+    from shh_code.web.types import GENERIC, FirewallBlocked
+
+    if failure is None:
+        failure = FirewallBlocked("couldn't reach plain.example (connection refused); if a firewall blocks it, allow "
+                                  "it and retry", "plain.example", GENERIC)
+        failure.https_failed = reason
+    page = FetchedPage(PLAIN, PLAIN, "text/html", "hello")
+    fake = FakeWeb(page=page, local_errors={UPGRADED: failure})
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)]), ("done", [])]},
+                                            fake=fake, routing=Routing(fetch="local"), answers=["y", "y"])
+    assert agent.run_turn("go").status == "done"
+    assert len(prompts) == 2 and f"url: {UPGRADED}, upgraded from {PLAIN}" in prompts[0]
+    assert prompts[1] == (
+        f"WebFetch: https failed: {reason}.\n"
+        "Fetch the page over plain http:// from this machine instead?\n"
+        f"  url: {PLAIN}\n"
+        f"  who sees it: {SEES_LOCAL_FETCH}\n"
+        "  plain http://: the page travels unencrypted, so anyone on the way can read or change it; this is asked "
+        "every time\n"
+        "Fetch it over plain http? [y]es / [n]o, another way / [s]top: ")
+    assert fake.sent == [("local_fetch", UPGRADED, False), ("local_fetch", PLAIN, True)]
+    assert f"https failed for plain.example: {failure}" in out.getvalue().replace("\n    ", " ")
+    assert not any(b for b in agent.web_log[0].get("blocked", []))  # not treated as a firewall block
+    entry = agent.web_log[0]
+    assert entry["upgrade"]["outcome"] == "fell back to http" and entry["upgrade"]["approved"] is True
+    assert entry["upgrade"]["reason"] == reason
+    assert tool_results(agent)[0].startswith(f"[https failed ({reason}); fetched over plain http after the user "
+                                             f"approved it: {PLAIN}]")
+    from shh_code.web.webtools import format_web
+    assert f"upgraded to https, which failed ({reason}); plain http approved" in format_web(entry)
+
+
+@pytest.mark.parametrize("failure", [tls_failure(), None])
+def test_a_no_to_plain_http_sends_nothing_over_http(tmp_path, failure):
+    from shh_code.web.types import GENERIC, FirewallBlocked
+
+    if failure is None:
+        failure = FirewallBlocked("couldn't reach plain.example (connection refused)", "plain.example", GENERIC)
+        failure.https_failed = "connection refused"
+    fake = FakeWeb(local_errors={UPGRADED: failure})
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)])]}, fake=fake,
+                                            routing=Routing(fetch="local"), answers=["y", "s"])
+    result = agent.run_turn("go")
+    assert result.status == "denied" and len(prompts) == 2
+    assert fake.sent == [("local_fetch", UPGRADED, False)]  # the https attempt only
+    entry = agent.web_log[0]
+    assert entry["status"] == "denied" and entry["upgrade"]["approved"] is False
+    from shh_code.web.webtools import format_web
+    assert "plain http denied" in format_web(entry)
+
+
+def test_a_redirect_from_the_upgraded_url_to_http_still_asks(tmp_path):
+    fake = Redirecting({UPGRADED: PLAIN})
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)]), ("done", [])]},
+                                          fake=fake, routing=Routing(fetch="local"), answers=["a", "y"])
+    assert agent.run_turn("go").status == "done" and len(prompts) == 2
+    assert "redirects to plain http://" in prompts[1] and "[a]lways" not in prompts[1]
+    assert fake.sent == [("local_fetch", UPGRADED, False), ("local_fetch", PLAIN, True)]
+
+
+def test_an_explicit_port_is_kept(tmp_path):
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url="http://plain.example:8080/x"),
+                                                                 fetch("c2", url="http://plain.example:80/y")]),
+                                                            ("done", [])]},
+                                          routing=Routing(fetch="local"))
+    assert agent.run_turn("go").status == "done"
+    assert "url: https://plain.example:8080/x, upgraded from http://plain.example:8080/x" in prompts[0]
+    assert [s[1] for s in fake.sent] == ["https://plain.example:8080/x", "https://plain.example/y"]
+
+
+def test_an_https_failure_on_8080_falls_back_to_http_on_8080(tmp_path):
+    fake = FakeWeb(local_errors={"https://plain.example:8080/": tls_failure()})
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url="http://plain.example:8080/")]),
+                                                            ("done", [])]},
+                                          fake=fake, routing=Routing(fetch="local"))
+    assert agent.run_turn("go").status == "done" and len(prompts) == 2
+    assert fake.sent == [("local_fetch", "https://plain.example:8080/", False),
+                         ("local_fetch", "http://plain.example:8080/", True)]
+
+
+def test_the_fallback_upgrades_too_and_tinfoil_gets_the_url_as_written(tmp_path):
+    fake = FakeWeb(tinfoil_fetch_error=WebError("exa timed out"), local_errors={UPGRADED: tls_failure()})
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)]), ("done", [])]},
+                                          fake=fake, answers=["y", "y", "y"])
+    assert agent.run_turn("go").status == "done"
+    assert f"url: {PLAIN}" in prompts[0] and "Tinfoil" in prompts[0]
+    assert "Fall back to fetching" in prompts[1] and f"url: {UPGRADED}, upgraded from {PLAIN}" in prompts[1]
+    assert "[a]lways for WebFetch from this machine" in prompts[1]
+    assert "https failed: TLS handshake failed" in prompts[2] and "[a]lways" not in prompts[2]
+    assert fake.sent == [("local_fetch", UPGRADED, False), ("local_fetch", PLAIN, True)]
+    entry = agent.web_log[0]
+    assert entry["fallback"]["approved"] is True and entry["upgrade"]["outcome"] == "fell back to http"
+
+
+def test_yes_and_no_terminal_never_reach_the_upgrade(tmp_path):
+    for routing in (Routing(), Routing(fetch="local")):
+        fake = FakeWeb(tinfoil_fetch_error=WebError("exa timed out"))
+        agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1", url=PLAIN)])]}, fake=fake,
+                                              routing=routing, interactive=False, auto_yes=True)
+        assert agent.run_turn("go").status == "denied" and fake.sent == [] and prompts == []
+
+
+# ------------------------------------------------------------------ "always" for local fetches, this session only
+
+def test_always_on_the_fallback_covers_later_local_fetches_and_shows_the_note_once(tmp_path):
+    fake = FakeWeb(tinfoil_fetch_error=WebError("exa timed out"))
+    agent, model, fake, prompts, out = make(tmp_path, {
+        "go": [("", [fetch("c1"), fetch("c2", url="https://b.example/")]), ("done", [])]},
+        fake=fake, answers=["a", "a"])
+    assert agent.run_turn("go").status == "done"
+    # c1: Tinfoil (always), fallback (always); c2: both covered
+    assert len(prompts) == 2 and "Fall back" in prompts[1]
+    assert [s[1] for s in fake.sent] == ["https://example.org/", "https://b.example/"]
+    assert out.getvalue().count(LOCAL_ALWAYS_NOTE) == 1
+    assert LOCAL_FETCH_SCOPE in agent.permissions.always
+    # the same always answers the local route (one scope for both)
+    agent.web.set_route("fetch", "local")
+    model.script["go"] = [("", [fetch("c3", url="https://c.example/")]), ("done", [])]
+    assert agent.run_turn("go").status == "done" and len(prompts) == 2
+    assert out.getvalue().count(LOCAL_ALWAYS_NOTE) == 1
+
+
+def test_always_on_the_local_route_answers_the_fallback(tmp_path):
+    fake = FakeWeb(tinfoil_fetch_error=WebError("exa timed out"))
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=fake,
+                                            routing=Routing(fetch="local"), answers=["a", "y"])
+    assert agent.run_turn("go").status == "done" and len(prompts) == 1
+    agent.web.set_route("fetch", "tinfoil-then-local")
+    model.script["go"] = [("", [fetch("c2")]), ("done", [])]
+    assert agent.run_turn("go").status == "done"
+    assert len(prompts) == 2 and "Tinfoil" in prompts[1]  # only the Tinfoil question; the fallback is covered
+    assert [s[0] for s in fake.sent] == ["local_fetch", "local_fetch"]
+
+
+def test_always_is_for_this_session_only_and_never_saved(tmp_path):
+    fake = FakeWeb(tinfoil_fetch_error=WebError("exa timed out"))
+    agent, model, fake, prompts, _ = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=fake,
+                                          routing=Routing(fetch="local"), answers=["a"])
+    assert agent.run_turn("go").status == "done" and len(prompts) == 1
+    before = {p for p in tmp_path.rglob("*")}
+    # a new session (a new run: fresh permissions and web state) asks again
+    agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch("c1")]), ("done", [])]}, fake=FakeWeb(),
+                                            routing=Routing(fetch="local"), answers=["y"])
+    assert agent.run_turn("go").status == "done" and len(prompts) == 1 and "[a]lways" in prompts[0]
+    assert LOCAL_ALWAYS_NOTE not in out.getvalue()
+    assert not any("always" in p.name for p in tmp_path.rglob("*") if p not in before)
+
+
+def test_always_does_not_cover_http_personal_details_or_redirects_elsewhere(tmp_path):
+    from shh_code.web import outbound
+
+    personal = "https://example.org/search?q=jq.applebaum%40acmecorp.io"
+    ident = outbound.Identity()
+    fake = Redirecting({"https://example.org/r": "https://elsewhere.example/"},
+                       tinfoil_fetch_error=WebError("exa timed out"),
+                       local_errors={UPGRADED: tls_failure()})
+    web = WebAccess(Routing(), fake, identity=ident)
+    agent, model, fake, prompts, out = make(tmp_path, {
+        "go": [("", [fetch("c1"), fetch("c2", url=PLAIN), fetch("c3", url=personal),
+                     fetch("c4", url="https://example.org/r")]), ("done", [])]},
+        web=web, fake=fake, answers=["a", "a", "y", "y", "y"])
+    assert agent.run_turn("go").status == "done"
+    # c1: Tinfoil (always) and fallback (always); c2: https covered, plain http asked; c3: personal details asked;
+    # c4: the redirect to another host asked
+    assert len(prompts) == 5
+    assert "https failed: TLS handshake failed" in prompts[2] and "[a]lways" not in prompts[2]
+    assert "personal details" in prompts[3] and "[a]lways" not in prompts[3]
+    assert "redirects to another site" in prompts[4] and "[a]lways" not in prompts[4]

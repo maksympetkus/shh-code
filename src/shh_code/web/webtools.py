@@ -26,14 +26,34 @@ Routing (per operation; see settings.py for the "web" object of the user setting
   or the sites see this machine's IP address and that a VPN hides it (VPN_SEARCH, VPN_FETCH): at startup, on
   the /web change, and in /web. tinfoil-then-local gets it only when its local fallback fires, the first time.
 
+  http:// from this machine: a plain http:// URL fetched locally (the local route, or the local fallback) is
+  tried as https:// first on the same host (localfetch.https_upgrade: an explicit port is kept, so
+  http://host:8080/ becomes https://host:8080/; http's default port maps to https's). That attempt is an https
+  fetch like any other: the same guard, the same question ("url: https://..., upgraded from http://..."), the
+  same "always" and the same redirect rules. Plain http follows only when https failed before any answer, at
+  the transport or TLS level (localfetch marks WebError.https_failed: connection refused or reset, a TLS
+  handshake or certificate error, a timeout while connecting, a proxy that could not reach the port), and only
+  after a question of its own ("https failed: <reason>"), asked every time. An https answer with any HTTP status
+  (404, 500, ...) is https working and is the result. No http request goes out before that second yes. So an
+  http URL costs one question when https works and two when it does not (one with "always" for local fetches
+  given). The audit entry records the upgrade ("upgrade": outcome, and for a fallback the reason and answer)
+  and the model is told the URL used ("[fetched over https: ...]" or "[https failed (...); fetched over plain
+  http ...]"). The Tinfoil route passes the URL as written: the enclave hands it to Exa's contents API
+  (confidential-websearch internal/fetch/fetch.go, read 2026-12-11), which fetches it from Exa's side, so
+  nothing leaves this machine unencrypted, and the enclave's answer cannot tell a TLS failure from any other.
+
 Approval
 
   Every query and URL is shown exactly (control characters made visible) with the backend and who sees what,
   and the user answers [y]es, [n]o (another way), [s]top or [a]lways. "Always" covers one (tool, backend) pair
-  for the session:
-  WebFetch via tinfoil does not cover WebFetch via local, nor the local fallback, which is asked for each
-  call: "always" does not answer it. A plain http:// URL fetched from this machine is asked every time and
-  "always" does not cover it either. For a public SearXNG instance "always" covers that instance only, so a
+  for the session (this run, in memory; nothing saves it):
+  WebFetch via tinfoil does not cover fetches from this machine. Those have one scope, LOCAL_FETCH_SCOPE
+  ("WebFetch from this machine"), shared by the local route and the local fallback of tinfoil-then-local: an
+  "always" given to either question answers both from then on, and the first one shows LOCAL_ALWAYS_NOTE once
+  (sites see the IP address unless a VPN is used). Even then these are asked every time: plain http (the
+  fallback after a failed https upgrade included), a URL in which outbound.url_findings finds personal details,
+  a redirect to another host or port, a name only the proxy can resolve (its own per-host "always"), and an
+  internal target is refused unasked. For a public SearXNG instance "always" covers that instance only, so a
   failover to another public instance is asked again, naming it (a different operator sees the query).
   --yes never approves a web call (decision of 2026-10-08: every outgoing query or URL is asked), so without
   a terminal every web call is denied.
@@ -44,8 +64,8 @@ Approval
   cannot be checked against private addresses; "always" covers that host only; web.proxy_dns: true skips
   the question; without a terminal it is denied, naming that setting). A local fetch redirected to another
   host or port, or from https to plain http, stops before anything is sent there and the user is asked
-  again, through the same question and scope, with the new URL shown (a plain-http target with the http
-  warning, and "always" never covers it); a URL already approved in the same call is not asked twice.
+  again with the new URL shown (a plain-http target with the http warning); no "always" covers or is offered
+  for that question; a URL already approved in the same call is not asked twice.
   Redirects within the same host and port, http upgraded to https, plain-http redirects on the host of an
   approved http URL, and https redirects that only add or drop a leading "www." are followed (all through
   the guard; the www. ones are listed in the audit entry and the sources). A query or URL holding a
@@ -184,6 +204,10 @@ VPN_SEARCH = ("local search sends your queries from this machine's IP address; u
               "search provider to see it")
 VPN_FETCH = ("local fetch opens pages from this machine's IP address; use a VPN if you don't want the sites to "
              "see it")
+# the one "always" scope for fetches from this machine: the local route and the local fallback of tinfoil-then-local
+LOCAL_FETCH_SCOPE = f"{FETCH_NAME} from this machine"
+LOCAL_ALWAYS_NOTE = "local fetches approved for this session; sites see your IP address unless you use a VPN."
+ALWAYS_REASON = "always allowed this session"  # permissions.Permissions.ask's reason for an "always" answer
 PUBLIC_SEARXNG = "public instance, picked at random"
 KEPT_SEARXNG = "public instance"  # web.searxng_url (or /web searxng URL) naming an instance of the public pool
 
@@ -566,6 +590,7 @@ class WebAccess:
         self._lock = threading.Lock()
         self._vpn_shown = {"search": False, "fetch": False}  # the VPN note was shown since the op became local
         self.fallback_vpn_shown = False  # tinfoil-then-local: the note went with a local fallback already
+        self.local_always_noted = False  # LOCAL_ALWAYS_NOTE was shown (the first "always" for local fetches)
         # web.outbound_model "auto": the model the first scrub of this session settled on, tried first from then on
         self.scrub_auto_model: str | None = None
         # a firewall's refusal (blocked_choice): the tools ("web_search", "web_fetch") whose blocked calls the
@@ -1094,6 +1119,9 @@ class _Call:
     instance: str = ""  # local search through a public SearXNG instance: its host
     scrub: dict | None = None  # search: the outbound scrub (mode, categories removed, model); never the originals
     personal: list[str] = field(default_factory=list)  # fetch: categories of personal details found in the URL
+    # fetch of an http:// URL from this machine: {"from", "to", "outcome": "upgraded" | "fell back to http" |
+    # "https failed, no fallback", and for a fallback "reason", "detail" and "approved"}
+    upgrade: dict | None = None
 
     def entry(self) -> dict:
         key = "query" if self.tool == SEARCH_NAME else "url"
@@ -1113,6 +1141,8 @@ class _Call:
             out["scrub"] = {k: (list(v) if isinstance(v, (list, tuple)) else v) for k, v in self.scrub.items()}
         if self.personal:
             out["personal_details"] = list(self.personal)
+        if self.upgrade is not None:
+            out["upgrade"] = dict(self.upgrade)
         if self.redirects:
             out["redirects"] = [dict(r) for r in self.redirects]
         if self.www_redirects:
@@ -1797,8 +1827,9 @@ def _max_ref(text: str, limit: int) -> int:
 
 
 def _local_fetch_lines(url: str, http: bool, intro: list[str], proxy: str | None = None,
-                       personal: list[str] | tuple[str, ...] = ()) -> list[str]:
-    lines = [*intro, f"  url: {shown(url)}", f"  who sees it: {SEES_LOCAL_FETCH}"]
+                       personal: list[str] | tuple[str, ...] = (), upgraded_from: str | None = None) -> list[str]:
+    shown_url = shown(url) + (f", upgraded from {shown(upgraded_from)}" if upgraded_from else "")
+    lines = [*intro, f"  url: {shown_url}", f"  who sees it: {SEES_LOCAL_FETCH}"]
     if personal:
         lines.append(f"  warning: {outbound.url_warning(personal)}; this is asked every time")
     if proxy:
@@ -1815,10 +1846,27 @@ def _proxy(web, url: str) -> str | None:
     return find(url) if find is not None else None
 
 
+def _ask_local(agent, rec: _Call, lines: list[str], question: str):
+    """The question for a fetch from this machine (the local route, or the local fallback of tinfoil-then-local):
+    one "always" scope for both (LOCAL_FETCH_SCOPE), not offered when the URL holds personal details. The
+    first time "always" is given, a note says what it means for the IP address."""
+    web = agent.web
+    decision = _ask(agent, LOCAL_FETCH_SCOPE, lines, question, always_ok=not rec.personal)
+    if decision.allowed and decision.reason == ALWAYS_REASON and not web.local_always_noted:
+        web.local_always_noted = True
+        _tell(agent, LOCAL_ALWAYS_NOTE, fit=False)
+    return decision
+
+
 def _fetch(agent, rec: _Call, url: str, question: str) -> tuple[str, str]:
+    """One WebFetch. A plain http:// URL that is fetched from this machine is tried as https:// first
+    (localfetch.https_upgrade), asked about as that https URL; plain http follows only after a transport or TLS
+    failure, asked separately (_fetch_from_here). The Tinfoil enclave gets the URL as the model wrote it."""
     web = agent.web
     summary = f"{FETCH_NAME}({shown(url, 120)})"
-    http = urlsplit(url).scheme.lower() == "http"
+    from .localfetch import https_upgrade
+
+    upgrade = https_upgrade(url)
     page = None
     if rec.backend in ("tinfoil", "tinfoil-then-local"):
         lines = [f"{FETCH_NAME} via the Tinfoil websearch enclave ({TINFOIL_HOST})",
@@ -1847,12 +1895,14 @@ def _fetch(agent, rec: _Call, url: str, question: str) -> tuple[str, str]:
             if not web.fallback_vpn_shown:  # the first fallback of the run says what a local fetch reveals
                 web.fallback_vpn_shown = True
                 _tell(agent, VPN_FETCH, fit=False)
-            lines = _local_fetch_lines(url, http, [
+            target = upgrade or url
+            lines = _local_fetch_lines(target, False, [
                 f"{FETCH_NAME}: {kind} ({failure}).",
-                "Fall back to fetching the page directly from this machine?"], _proxy(web, url), rec.personal)
-            # asked for this very call: "always" does not answer it (--yes never answers a web question)
-            decision = _ask(agent, f"{FETCH_NAME} local fallback", lines, "Fetch it from this machine?",
-                            always_ok=False)
+                "Fall back to fetching the page directly from this machine?"], _proxy(web, target), rec.personal,
+                upgraded_from=url if upgrade else None)
+            # --yes never answers it; "always" (shared with the local route) does, unless the URL holds personal
+            # details
+            decision = _ask_local(agent, rec, lines, "Fetch it from this machine?")
             rec.fallback["approved"] = decision.allowed
             if not decision.allowed:
                 reason = decision.reason
@@ -1862,38 +1912,89 @@ def _fetch(agent, rec: _Call, url: str, question: str) -> tuple[str, str]:
                 raise WebDenied(reason, f"{FETCH_NAME} local fallback ({shown(url, 120)})") from None
             if agent._cancelled():
                 raise KeyboardInterrupt from None
-            page = _local_fetch(agent, rec, url, http, f"{FETCH_NAME} local fallback", always_ok=False)
+            page = _fetch_from_here(agent, rec, url, upgrade)
     else:  # local
-        lines = _local_fetch_lines(url, http, [f"{FETCH_NAME} from this machine (local fetcher)"], _proxy(web, url),
-                                   rec.personal)
-        # personal details in the URL: asked for this very call, "always" neither offered nor counted
-        decision = _ask(agent, f"{FETCH_NAME} via local", lines, "Fetch this page?",
-                        always_ok=not http and not rec.personal)
+        target = upgrade or url
+        lines = _local_fetch_lines(target, False, [f"{FETCH_NAME} from this machine (local fetcher)"],
+                                   _proxy(web, target), rec.personal, upgraded_from=url if upgrade else None)
+        decision = _ask_local(agent, rec, lines, "Fetch this page?")
         if not decision.allowed:
             _deny(agent, rec, decision, summary)
         rec.approved = True
         if agent._cancelled():
             raise KeyboardInterrupt
-        page = _local_fetch(agent, rec, url, http, f"{FETCH_NAME} via local", always_ok=not rec.personal)
+        page = _fetch_from_here(agent, rec, url, upgrade)
     hops = tuple(getattr(page, "www_hops", ()) or ())
     rec.www_redirects = [redact(h) for h in hops]
     sources = list(dict.fromkeys(u for u in (page.final_url or page.url, url, *hops) if u))
-    return _finish(agent, rec, question, _page_text(page), sources, reader=True)
+    status, text = _finish(agent, rec, question, _page_text(page), sources, reader=True)
+    note = _upgrade_note(rec)
+    return status, (f"{note}\n{text}" if note else text)
 
 
-def _local_fetch(agent, rec: _Call, url: str, http: bool, scope: str, *, always_ok: bool) -> FetchedPage:
+def _upgrade_note(rec: _Call) -> str:
+    """What the model is told about the URL used for an http:// URL fetched from this machine: the https form it
+    was upgraded to, or the plain http one after https failed. Only URLs the user approved and fixed text: a
+    redirect's target is chosen by the site, so it is not named here (the reader lists its sources)."""
+    up = rec.upgrade
+    if up is None:
+        return ""
+    if up.get("outcome") == "upgraded":
+        return (f"[fetched over https: {redact(shown(up['to'], MAX_URL_CHARS))} "
+                f"(upgraded from {redact(shown(up['from'], MAX_URL_CHARS))})]")
+    return (f"[https failed ({up.get('reason', '')}); fetched over plain http after the user approved it: "
+            f"{redact(shown(up['from'], MAX_URL_CHARS))}]")
+
+
+def _fetch_from_here(agent, rec: _Call, url: str, upgrade: str | None) -> FetchedPage:
+    """Fetch an approved URL from this machine. For a plain http:// URL, `upgrade` is its https:// form, which
+    the user approved instead: that is fetched (as any https URL, redirects included); only when it fails before
+    any answer, at the transport or TLS level (WebError.https_failed: refused, reset, a TLS handshake or
+    certificate error, a timeout while connecting), is the user asked about plain http, every time, and the
+    http:// URL fetched on a yes. An https answer of any HTTP status counts as https working: no fallback."""
+    proxy_hosts: set[str] = set()  # names the user let the proxy resolve, kept for the fallback in this call
+    if upgrade is None:
+        return _local_fetch(agent, rec, url, urlsplit(url).scheme.lower() == "http", LOCAL_FETCH_SCOPE,
+                            proxy_hosts=proxy_hosts)
+    rec.upgrade = {"from": url, "to": upgrade, "outcome": "upgraded"}
+    try:
+        return _local_fetch(agent, rec, upgrade, False, LOCAL_FETCH_SCOPE, proxy_hosts=proxy_hosts)
+    except WebError as e:
+        reason = getattr(e, "https_failed", "")
+        if not reason or getattr(e, "sent", False) or not isinstance(reason, str):
+            rec.upgrade["outcome"] = "https failed, no fallback"
+            raise
+        detail = shown(str(e), MAX_ERROR_DETAIL)
+        rec.upgrade.update(outcome="fell back to http", reason=reason, detail=detail, approved=None)
+    _tell(agent, f"{FETCH_NAME}: https failed for {shown(_host(upgrade), 100)}: {detail}", wrap=True)
+    lines = _local_fetch_lines(url, True, [f"{FETCH_NAME}: https failed: {reason}.",
+                                           "Fetch the page over plain http:// from this machine instead?"],
+                               _proxy(agent.web, url), rec.personal)
+    decision = _ask(agent, LOCAL_FETCH_SCOPE, lines, "Fetch it over plain http?", always_ok=False)
+    rec.upgrade["approved"] = decision.allowed
+    if not decision.allowed:
+        rec.status, rec.error = "denied", decision.reason
+        raise WebDenied(decision.reason, f"{FETCH_NAME} plain http ({shown(url, 120)})")
+    if agent._cancelled():
+        raise KeyboardInterrupt
+    return _local_fetch(agent, rec, url, True, LOCAL_FETCH_SCOPE, proxy_hosts=proxy_hosts)
+
+
+def _local_fetch(agent, rec: _Call, url: str, http: bool, scope: str, *,
+                 proxy_hosts: set[str] | None = None) -> FetchedPage:
     """Fetch an approved URL from this machine. A redirect to another host or port, or from https to plain
-    http (localfetch stops there, nothing sent), is put to the user again with the new URL, under the same
-    scope as the first question ("always" for it counts when it counted there, never for plain http); each
-    approved hop is fetched as a fresh request, and a URL already approved in this call is not asked again.
-    A name only the proxy can resolve is asked about once per host (proxy_dns_question). The guard and the
-    secret check run on the new URL before the question, as for the first one."""
+    http (localfetch stops there, nothing sent), is put to the user again with the new URL, every time: no
+    "always" counts for it. Each approved hop is fetched as a fresh request, and a URL already approved in this
+    call is not asked again. A name only the proxy can resolve is asked about once per host (proxy_dns_question);
+    `proxy_hosts` collects the ones allowed, shared across the calls of one WebFetch. The guard and the secret
+    check run on the new URL before the question, as for the first one."""
     from .localfetch import check_target
 
     web = agent.web
     current, allow_http = url, http
     approved = {url}
-    proxy_hosts: set[str] = set()
+    if proxy_hosts is None:
+        proxy_hosts = set()
     while True:
         _step(agent, "fetch:local")
         try:
@@ -1932,8 +2033,9 @@ def _local_fetch(agent, rec: _Call, url: str, http: bool, scope: str, *, always_
             lines = _local_fetch_lines(target, to_http, [
                 f"{FETCH_NAME}: {shown(source, 200)} redirects {what}.",
                 "Nothing has been sent there yet."], _proxy(web, target), personal)
-            decision = _ask(agent, scope, lines, "Follow the redirect and fetch this page?",
-                            always_ok=always_ok and not to_http and not personal)
+            # asked every time: "always" for local fetches covers the URLs the model asked for, not where a
+            # site sends them
+            decision = _ask(agent, scope, lines, "Follow the redirect and fetch this page?", always_ok=False)
             entry["approved"] = decision.allowed
             if not decision.allowed:
                 rec.status, rec.error = "denied", decision.reason
@@ -2106,6 +2208,16 @@ def format_web(entry: dict) -> str:
         parts.append("personal details removed (" + ", ".join(map(str, scrub["removed"])) + ")")
     if entry.get("personal_details"):
         parts.append("URL has personal details (" + ", ".join(map(str, entry["personal_details"])) + ")")
+    up = entry.get("upgrade")
+    if isinstance(up, dict):
+        if up.get("outcome") == "fell back to http":
+            answer = {True: "approved", False: "denied", None: "not asked"}.get(up.get("approved"), "?")
+            parts.append(f"upgraded to https, which failed ({shown(str(up.get('reason', '?')), 60)}); "
+                         f"plain http {answer}")
+        elif up.get("outcome") == "upgraded":
+            parts.append("upgraded to https")
+        else:
+            parts.append("upgraded to https, which failed")
     pii = entry.get("pii")
     if isinstance(pii, dict):
         parts.append("PII masked" if pii.get("masked") else "PII checked" if pii.get("checked") else "PII not checked")

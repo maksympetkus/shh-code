@@ -14,6 +14,16 @@ local GPU verifier (spdm_msrt_resp_msg.py):
     record    per block: index(1) spec 1 = DMTF(1) size(2 LE) [type(1) value_size(2 LE) value]
     opaque    per field: type(2 LE) size(2 LE) value(size)
 
+Blackwell GPUs send the opaque data in NVIDIA's newer "NVDAOD" form instead, as NVIDIA's attestation SDK parses
+it (NVIDIA/attestation-sdk, nv-attestation-sdk-cpp spdm_opaque_data_parser.cpp and gpu_opaque_data_parser.cpp,
+e1f9881 of 2026-12-07):
+
+    header    magic "NVDAOD"(6) profile(2 LE, must be 0) major(1) minor(1) reserved(2)   = 12 bytes
+    opaque    per field: type(2 LE) value_type(2 LE) size(2 LE) value(size)
+
+There the header's major number is the opaque-data version (at most 2, as NVIDIA's SDK requires), and an id-34
+entry, if one is still sent, is ignored as NVIDIA ignores it. FEATURE_FLAG (id 36) is read the same way in both.
+
 The parser is strict: every length is checked before it is read, the record must hold exactly its blocks, the
 opaque data exactly its fields, the signature must fill the rest exactly, and ids 34 and 36 must each appear
 once. Anything else is an error, never a partial answer.
@@ -31,6 +41,9 @@ SIGNATURE_LEN = 96  # ECDSA P-384, raw r || s
 OPAQUE_DATA_VERSION = 34
 FEATURE_FLAG = 36
 SPT, MPT, PPCIE = 0, 1, 2
+NVDAOD_MAGIC = b"NVDAOD"
+NVDAOD_HEADER_LEN = 12
+NVDAOD_MAX_VERSION = 2  # NVIDIA's MAX_OPAQUE_DATA_VERSION
 # the modes shh accepts, as /attest names them
 MODES = {SPT: "single-GPU (SPT)", MPT: "multi-GPU (MPT)"}
 _REPORTED = {SPT: "SPT", MPT: "MPT", PPCIE: "PPCIe, protected PCIe: GPU-to-GPU traffic is not encrypted"}
@@ -78,6 +91,12 @@ def _record(record: bytes, blocks: int) -> None:
 def opaque_fields(raw: bytes) -> dict[int, bytes]:
     """The OpaqueData fields of one GPU's evidence (request || signed response), by id. Raises ValueError on
     anything malformed, including a repeated version or feature-flag field."""
+    return _opaque(raw)[1]
+
+
+def _opaque(raw: bytes) -> tuple[int | None, dict[int, bytes]]:
+    """The opaque-data version from an NVDAOD header (None in the older form, which carries it as field 34) and
+    the fields by id."""
     if len(raw) < REQUEST_LEN:
         raise ValueError("the evidence is truncated in the request")
     req = raw[:REQUEST_LEN]
@@ -97,14 +116,28 @@ def opaque_fields(raw: bytes) -> dict[int, bytes]:
     r.take(SIGNATURE_LEN, "signature")
     if r.left():
         raise ValueError(f"the response has {r.left()} trailing bytes after the signature")
+    header: int | None = None
+    if o.data[:len(NVDAOD_MAGIC)] == NVDAOD_MAGIC and len(o.data) >= NVDAOD_HEADER_LEN:
+        o.take(len(NVDAOD_MAGIC), "header")
+        if (profile := o.num(2, "header profile")) != 0:
+            raise ValueError(f"the opaque data is in NVDAOD profile {profile}, not 0")
+        header = o.num(1, "header version")
+        o.take(3, "header")  # minor version and reserved bytes
+        if not 1 <= header <= NVDAOD_MAX_VERSION:
+            raise ValueError(f"the opaque data is NVDAOD version {header}, which shh-code can't read")
     fields: dict[int, bytes] = {}
     while o.left():
         kind = o.num(2, "field type")
+        if header is not None:
+            o.take(2, "field value type")
+            if kind == OPAQUE_DATA_VERSION:  # the header's version decides, as in NVIDIA's SDK
+                o.take(o.num(2, "field size"), "field value")
+                continue
         value = o.take(o.num(2, "field size"), "field value")
         if kind in fields and kind in (OPAQUE_DATA_VERSION, FEATURE_FLAG):
             raise ValueError(f"opaque field {kind} appears more than once")
         fields.setdefault(kind, value)
-    return fields
+    return header, fields
 
 
 def _small_int(value: bytes, name: str) -> int:
@@ -120,10 +153,11 @@ def gpu_mode(evidence_b64: str) -> int:
         raw = base64.b64decode(evidence_b64, validate=True)
     except (binascii.Error, ValueError, TypeError):
         raise ValueError("the evidence is not base64") from None
-    fields = opaque_fields(raw)
-    if OPAQUE_DATA_VERSION not in fields:
-        raise ValueError("the opaque data has no version field")
-    version = _small_int(fields[OPAQUE_DATA_VERSION], "opaque-data version")
+    version, fields = _opaque(raw)
+    if version is None:
+        if OPAQUE_DATA_VERSION not in fields:
+            raise ValueError("the opaque data has no version field")
+        version = _small_int(fields[OPAQUE_DATA_VERSION], "opaque-data version")
     if version < 1:
         raise ValueError(f"the opaque data is version {version}, which has no mode field")
     if FEATURE_FLAG not in fields:

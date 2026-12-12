@@ -58,6 +58,15 @@ TDX_FORMAT = "https://tinfoil.sh/format/tdx-quote/v1"
 GPU_FORMAT = "https://tinfoil.sh/format/nvidia-gpu-evidence/v1"
 TLS_KEY_FORMAT = "https://tinfoil.sh/key/spki-fp-sha256/v1"
 HPKE_KEY_FORMAT = "https://tinfoil.sh/key/x25519-hpke/v1"
+# The optional "hpke-pq" item (tinfoil-go verify/document, 2026-12): a 1216-byte MLKEM768-X25519 (X-Wing, HPKE KEM
+# 0x647a) public key, the 1184-byte ML-KEM-768 encapsulation key followed by the 32-byte X25519 key. Tinfoil's client
+# seals to it when it is there; shh checks it in full, records its fingerprint and still seals to the X25519 "hpke"
+# key. The "hpke" item may itself come in this format; shh can't seal to that yet, so such a host is skipped.
+HPKE_PQ_KEY_FORMAT = "https://tinfoil.sh/key/mlkem768-x25519-hpke/v1"
+MLKEM768_EK_BYTES = 1184
+HPKE_PQ_KEY_BYTES = MLKEM768_EK_BYTES + 32
+KEY_SETS = (frozenset({"tls", "hpke"}), frozenset({"tls", "hpke", "hpke-pq"}))
+PQ_ONLY_SKIP_REASON = "post-quantum-only HPKE key, not supported yet"
 CODE_COLLATERAL = "https://tinfoil.sh/collateral/sigstore-code/v1"
 PLATFORM_COLLATERAL = "https://tinfoil.sh/collateral/sigstore-platform/v1"
 VCEK_COLLATERAL = "https://tinfoil.sh/collateral/amd-vcek/v1"
@@ -198,9 +207,35 @@ class UnsupportedLayout(AttestationFailed):
     on. The host is never used and nothing is sent to it; the caller may try another host, which has to pass
     every check in full."""
 
-    def __init__(self, message: str, checks: list[Check], host: str) -> None:
+    def __init__(self, message: str, checks: list[Check], host: str, reason: str = LAYOUT_SKIP_REASON) -> None:
         super().__init__(message, checks)
-        self.host, self.reason = host, LAYOUT_SKIP_REASON
+        self.host, self.reason = host, reason
+
+
+class UnsupportedKey(ValueError):
+    """Raised by the key check when the enclave's "hpke" key is in the MLKEM768-X25519 format only, which this
+    version can't seal to: the host is skipped (UnsupportedLayout), never used."""
+
+
+def mlkem768_x25519_key(data: object, what: str) -> tuple[bytes, bool]:
+    """The raw bytes of an attested MLKEM768-X25519 HPKE key, which must be exactly 1216 bytes of lowercase hex,
+    and whether its ML-KEM-768 part was put through the encapsulation key check of FIPS 203 section 7.2 (every
+    coefficient below q). pyca/cryptography runs that check where it has ML-KEM (the locked 50.x does); an older
+    cryptography, which shh-code's ">=42" still allows, leaves only the format and size checks, which is enough
+    while shh-code never seals to this key. A key that fails is an attestation failure, never a reason to use
+    another key."""
+    if not isinstance(data, str) or not re.fullmatch(f"[0-9a-f]{{{2 * HPKE_PQ_KEY_BYTES}}}", data):
+        raise ValueError(f"{what} is not {HPKE_PQ_KEY_BYTES} bytes of lowercase hex")
+    raw = bytes.fromhex(data)
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem
+    except ImportError:
+        return raw, False
+    try:
+        mlkem.MLKEM768PublicKey.from_public_bytes(raw[:MLKEM768_EK_BYTES])
+    except ValueError:
+        raise ValueError(f"{what} fails the FIPS 203 encapsulation key check") from None
+    return raw, True
 
 
 def unsupported_layout(doc: object) -> bool:
@@ -307,6 +342,9 @@ class Verified:
     freshness: tuple[str, ...] = ()  # "config approved 1.2 h ago", one per approval
     # the one-line note for a config identity or revision new to this install, shown and audited once it is used
     config_note: str = ""
+    # SHA-256 (lowercase hex) of the attested post-quantum "hpke-pq" key's bytes, as Tinfoil's verifier reports it
+    # (HPKEPQPublicKeyFP), or "" when the enclave attests none. Checked and recorded; not sealed to yet
+    hpke_pq_fingerprint: str = ""
 
     @property
     def layout(self) -> str:
@@ -562,6 +600,10 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             checks.append(Check(name, False, str(e)))
             refused.append(e)
             return
+        except UnsupportedKey as e:  # like an unknown layout: the host is skipped, never used
+            checks.append(Check(name, False, str(e)))
+            raise UnsupportedLayout(f"{host} uses {LAYOUT_UNSUPPORTED} ({e})", checks, host,
+                                    PQ_ONLY_SKIP_REASON) from None
         except Exception as e:  # noqa: BLE001 - whatever goes wrong in a step, the attestation fails closed
             known = (ValueError, tdx.QuoteError, sevsnp.SnpError, dcap.DcapError, nras.NrasError,
                      provenance.ProvenanceError)
@@ -608,15 +650,32 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
             if it.get("id") in items:
                 raise ValueError(f"duplicate {it.get('id')} key")
             items[it.get("id")] = it
-        if set(items) != {"tls", "hpke"}:
-            raise ValueError(f"expected exactly a tls and an hpke key, got {sorted(map(str, items))}")
-        if items["tls"].get("format") != TLS_KEY_FORMAT or items["hpke"].get("format") != HPKE_KEY_FORMAT:
-            raise ValueError("unexpected key formats")
+        if set(items) not in KEY_SETS:
+            raise ValueError(f"expected a tls and an hpke key, and at most an hpke-pq key besides, got "
+                             f"{sorted(map(str, items))}")
+        if items["tls"].get("format") != TLS_KEY_FORMAT:
+            raise ValueError("unexpected TLS key format")
+        pq_fp, fips = "", False
+        if "hpke-pq" in items:
+            if items["hpke-pq"].get("format") != HPKE_PQ_KEY_FORMAT:
+                raise ValueError(f"hpke-pq key in an unexpected format "
+                                 f"({configlayout.shown(items['hpke-pq'].get('format'))})")
+            pq_raw, fips = mlkem768_x25519_key(items["hpke-pq"].get("data"), "hpke-pq key")
+            pq_fp = hashlib.sha256(pq_raw).hexdigest()
+        if items["hpke"].get("format") == HPKE_PQ_KEY_FORMAT:
+            mlkem768_x25519_key(items["hpke"].get("data"), "hpke key")  # malformed is a failure, not a skip
+            raise UnsupportedKey("its hpke key is MLKEM768-X25519 only, and this version of shh-code can seal only "
+                                 "to an X25519 one")
+        if items["hpke"].get("format") != HPKE_KEY_FORMAT:
+            raise ValueError("unexpected HPKE key format")
         tls_fp, hpke = str(items["tls"].get("data", "")), str(items["hpke"].get("data", ""))
         if not _HEX64.match(tls_fp) or not _HEX64.match(hpke):
             raise ValueError("keys are not 32-byte lowercase hex")
-        state.update(tls=tls_fp, hpke=hpke)
-        return f"TLS SPKI sha256 {tls_fp[:16]}…, HPKE X25519 {hpke[:16]}…"
+        state.update(tls=tls_fp, hpke=hpke, hpke_pq_fp=pq_fp)
+        pq = (f"; post-quantum MLKEM768-X25519 sha256 {pq_fp[:16]}… ("
+              f"{'FIPS 203 key check passed' if fips else 'format and size checked'}; attested, not used yet)"
+              if pq_fp else "")
+        return f"TLS SPKI sha256 {tls_fp[:16]}…, HPKE X25519 {hpke[:16]}…{pq}"
 
     def code() -> str:
         data = _collateral(doc, "code", CODE_COLLATERAL)
@@ -939,7 +998,7 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
         elif cfg != str(want):
             problem = f"the enclave's config asks for {cfg!r} GPUs, but its signed vm_shape and evidence say {want}"
         state["gpu_evidence"] = [e.get("evidence") for e in evs]  # what NRAS gets, read again by gpu_mode()
-        payload = json.dumps({"nonce": nonce.hex(), "arch": evs[0]["arch"],
+        payload = json.dumps({"nonce": nonce.hex(), "arch": evs[0]["arch"], "claims_version": nras.CLAIMS_VERSION,
                               "evidence_list": [{"certificate": e["certificate"], "evidence": e["evidence"]}
                                                 for e in evs]})
         res = svc.nras_verify(payload, nonce.hex(), svc.http, svc.now())
@@ -1217,6 +1276,7 @@ def verify_document(doc: dict, nonce: bytes, host: str, spec: ModelSpec, svc: Se
                     gpu_model=state.get("gpu_model", ""), gpu_mode=state.get("gpu_mode", ""),
                     withdrawn=tuple(accepted), older=tuple(older), stale=tuple(st.short for st in svc.stale_used),
                     platform_tag=state["platform_tag"], new_line=accepted_line, floor_records=floor_records,
+                    hpke_pq_fingerprint=state["hpke_pq_fp"],
                     **extra)
 
 

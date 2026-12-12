@@ -12,6 +12,7 @@ Keys (all optional):
   no_retry     the attestation fetches do not wait between their retries
   usage        each reply reports token usage (1000 prompt tokens, 50 completion tokens)
   web          the web tools' backends are tests/web_fakes.FakeWeb (no network; one hit, one page)
+  web_tls_fail URLs whose local fetch fails the TLS handshake (as localfetch reports it), for the https upgrade
   voice        the speech engines are tests/voice_fakes (no devices or models; heard: what the "microphone" says)
   prices       what `prices --check` reads instead of api.tinfoil.sh
   report       "tinfoil": the attestation report looks like the Tinfoil backend's (14 checks, the limits, the
@@ -158,8 +159,17 @@ if CONF.get("web"):
 
     _web_init = webtools.WebAccess.__init__
 
+    def _tls_fail(url):
+        from shh_code.web.types import WebError
+
+        e = WebError(f"the TLS handshake with {url} failed (WRONG_VERSION_NUMBER), so nothing was sent",
+                     kind="TLS failure")
+        e.https_failed = "TLS handshake failed"
+        return e
+
     def _fake_web(self, routing=None, backends=None, *, incognito=False, withdrawn=None):
-        _web_init(self, routing, FakeWeb() if backends is None else backends, incognito=incognito)
+        fake = FakeWeb(local_errors={u: _tls_fail(u) for u in CONF.get("web_tls_fail", ())})
+        _web_init(self, routing, fake if backends is None else backends, incognito=incognito)
 
     webtools.WebAccess.__init__ = _fake_web
 if CONF.get("voice"):

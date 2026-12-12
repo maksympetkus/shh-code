@@ -198,6 +198,7 @@ REPL commands:
 - `/mode [chat|code]` shows the mode or switches to the other one, starting a new conversation; see [Chat mode](#chat-mode).
 - `/auto` shows whether auto mode is on and what it covers here; `/auto on` and `/auto off` switch it for the rest of the session, sub-agents included. Turning it on prints one line saying what still asks. While it is on, the status line shows `auto`. See [Auto mode](sandbox.md#auto-mode).
 - `/add-dir` lists the directories the file tools may use, and `/add-dir PATH` adds one for the rest of the session, as `--add-dir` would; see [Permissions](sandbox.md#permissions).
+- `/agents` lists the sub-agents that were stopped mid-task and kept; `/agents resume N` (or `all`) runs them now and `/agents drop N` (or `all`) forgets them. See [Kept sub-agents](#kept-sub-agents-and-resuming-them).
 - `! COMMAND` runs a shell command yourself; see [Running a command yourself](#running-a-command-yourself).
 - `/memory`, `/voice`, `/replay` and `/web` are described under [Memory](sessions-and-memory.md#memory), [Voice](voice.md) and [Web access](web.md).
 
@@ -372,6 +373,33 @@ When a sub-agent finishes, a line such as `[explore#1 · deepseek-v4-1-flash] fi
 Write, Edit, MultiEdit and Bash calls from a `general` sub-agent go through the same permission prompts, labelled with the sub-agent (`call: [general#2] Write(a.py)` above the question `Allow [general#2] Write?`, and `Allow [general#2]?` for a path outside the session's directories), one at a time even when several sub-agents want to ask at once; an "always" answer applies to the main agent and every sub-agent for the rest of the session. The key-file protections apply to sub-agents unchanged.
 
 Ctrl-C while sub-agents run, including at one of their permission prompts, cancels the whole batch and discards every result. A reply that is still arriving is cut off at the socket and a running Bash command is killed along with its process group. A sub-agent busy with something else stops at its next step; the main agent waits up to five seconds for that and then moves on without it. The same happens to the other sub-agents when one of them gets a reply that fails verification. A reply cut off this way counts as cancelled rather than as a verification failure, so the session is kept.
+
+
+### Kept sub-agents and resuming them
+
+A sub-agent that is stopped mid-task by something other than you is kept, so its work so far is not lost. That happens when one of its replies fails verification, or when its own request fails for good: the network or Tinfoil's front end still failing after the retries, or a check service the attestation needs not answering. After a verification failure the other sub-agents of the batch that were still running are kept as well, since they were stopped only because of it. What is kept is the sub-agent's conversation up to its last verified reply (the reply that failed is never part of it), its todo list, the tools it used and the files it read and changed, its type, label, model and settings, the prompt it was given and the main agent's `Agent` call it answers. A conversation that ends in the middle of a step, such as tool calls of which only some got a result, is cut back to the last complete step, and the sub-agent is told which calls it should check again. A sub-agent that had no verified reply of its own yet is not kept: starting it again would do exactly the same. Sub-agents waiting in the queue had not started and are not kept either.
+
+The main agent's `Agent` call gets a result saying the sub-agent was stopped and kept, so the main agent does not start the same task again on its own. On your next message, the enclave is attested again from scratch first; nothing is asked and nothing is sent before that has passed. Then, before the main agent's turn starts, you are asked:
+
+```
+2 sub-agents were stopped mid-task:
+  general#3 (refactor the parser, ran 1h 52m, ~180K tokens to resend, about $0.32)
+  explore#4 (find the callers, ran 4m 10s, ~22K tokens to resend, about $0.04)
+Resuming sends each conversation again in full; the enclave's cache is cold, so every token of it is billed at the uncached rate.
+Resume them? [y]es / [n]o:
+```
+
+The size is an estimate of the conversation each one sends on its first request, and the cost is that at the model's uncached input price (left out when prices are not pinned). The question works like shh's other questions: keys you typed before it appeared do not answer it.
+
+- **y** runs them again as one batch, from their kept conversations, each on its own model; one on a model other than the main agent's has that model's enclave attested first. A kept sub-agent carries on from its last verified step and does not redo earlier ones. Their reports are added after your message in a note that shh-code writes, labelled as such and as not being your words, naming each sub-agent and its `Agent` call. Then the main agent's turn runs as usual. A sub-agent stopped again in the same way is kept again.
+- **n** drops them, and the same kind of note gives the main agent what each had done (its last text, the files it read, the tools it used), so it can decide what to do with the rest.
+- **Enter** or **Esc** leaves them kept and asks again at your next message; `/agents` handles them any time.
+
+`/agents resume` runs kept sub-agents straight away, without the question but after the same fresh attestation, and holds their reports for your next message. With `-p` nothing is asked and nothing is resumed: they are kept, and a line on stderr says so, so a later interactive `-c` can offer them. Kept sub-agents are saved with the session (see [What a session holds](sessions-and-memory.md#what-a-session-holds)), so `-c` and `/resume` offer them after a restart; with `--incognito` and `--sealed` they are kept in memory only, for the rest of the run.
+
+At most 8 are kept, and when a ninth comes the oldest is dropped with a warning. Eight is two full batches of four parallel sub-agents; each kept one can mean a resend of a large conversation, and the whole of each is in the session file, so more would make both the question and the file heavy for little gain.
+
+Ctrl-C, Esc or an `s` at a permission question stop sub-agents because you asked them to, and those are not kept.
 
 ## Tool calling
 

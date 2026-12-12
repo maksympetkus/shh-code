@@ -74,6 +74,7 @@ from .backends.base import (
 from .backends.sampling import EFFORT_NOTES, check_sampling, reasoning_params
 from .banner import check_tone
 from .batchbox import bar, call_marker
+from .kept import KeptAgent, restore_into
 from .permissions import GATED_TOOLS, USER_DENIED, USER_REFUSALS, Decision, Permissions
 from .status import LABELS, MODEL_PHASES, Row
 from .timing import fmt_secs
@@ -408,7 +409,7 @@ class SubUI:
         line = f"  [{self.label}] {text.strip()}"
         self.main.post(lambda: self.parent.warn(line), urgent=True)
 
-    def error(self, text: str) -> None:
+    def error(self, text: str, *, wrap: bool = False) -> None:  # wrap: as UI.error's; a sub-agent's row is one line
         self.last_error = text.strip()
         if self.main.cancel.is_set():
             return  # the batch is stopping: its one message says why, not each sub-agent's fallout
@@ -647,6 +648,11 @@ class SubAgent(Agent):
             sublog.log("reply_failed", self.label, outcome=getattr(reply, "status", type(reply).__name__))
         return reply
 
+    def resume_turn(self, note: str | None) -> TurnResult:
+        """Go on from a kept conversation (kept.restore_into put it in): `note` is appended first where the
+        conversation would not go on by itself; without one the next request is the one that was cut off."""
+        return self.run_turn(note or "", add=note is not None)
+
     def ask_for_report(self, why: str) -> tuple[str, bool]:
         """The run ended without a report: one more request, without tools, asks for it. Returns (report,
         from_reasoning): the reply's text, else the reasoning of that reply or of the last one before it (a model
@@ -688,6 +694,9 @@ class Job:
     started: float = 0.0
     alarms: list = field(default_factory=list)  # the protected changes its Bash calls made (SubUI.protected_changes)
     sub: SubAgent | None = None  # once it was made: for its partial work if the batch stops on an internal error
+    resume: KeptAgent | None = None  # a kept sub-agent going on from its kept conversation (kept.py)
+    backend_failed: bool = False  # a request of its own failed (BackendError, not a refusal): it is kept
+    kept: KeptAgent | None = None  # what was kept of it when it stopped
 
     @property
     def runs_on(self) -> str:
@@ -820,8 +829,13 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
             parent.ui.info(f"  [{job.label}] note: {job.note}")
     if not jobs:
         return results
+    return _run_batch(parent, jobs, results)
 
-    batch = Batch()
+
+def _run_batch(parent: Agent, jobs: list[Job], results: dict[str, tuple[str, str]],
+               batch: Batch | None = None) -> dict[str, tuple[str, str]]:
+    """Run `jobs` as one batch (run_agents, resume_kept); see run_agents for what it returns and raises."""
+    batch = batch or Batch()
     main = MainThread(batch.cancel)
     board = StatusBoard(parent.ui)
     # At most as many sub-agents at once as the pinned client has connections; the rest queue. With
@@ -892,12 +906,15 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
             board.close()
     failed = _verification_error(jobs)
     refused = _refusal(jobs)
+    _keep_stopped(parent, jobs, batch, failed)
     if failed is not None or refused is not None:
         # the run's hard stop (a forged reply) or the account's refusal ends the turn; what siblings had
         # finished, each reply verified, still goes into the history (Agent._pending_result)
         for job in jobs:
             if job.status in ("ok", "cut"):
                 results[job.call.id] = _keep(parent, job)
+            elif job.kept is not None:  # its result says it was kept, in place of "not run: ..."
+                results[job.call.id] = ("error", job.text)
         parent._agent_results.update(results)
         raise failed if failed is not None else cast(ProviderRefusal, refused)
     if batch.denied is not None:  # the parent's turn ends too: Agent._run_*_turn skip the rest of the reply
@@ -912,6 +929,111 @@ def run_agents(parent: Agent, calls: list[ToolCall]) -> dict[str, tuple[str, str
     for job in jobs:
         results[job.call.id] = _keep(parent, job)
     return results
+
+
+KEPT_RESULT = ("stopped: {reason}. shh-code kept this sub-agent's conversation so the user can resume it later; its "
+               "report (or, if the user drops it, its partial work) reaches you then. Don't start another sub-agent "
+               "on the same task unless the user asks.")
+# a sub-agent whose own request failed: its result keeps the partial work (the parent's turn goes on) and says this
+KEPT_AFTER_FAILURE = ("\n\nshh-code kept this sub-agent's conversation, so the user can resume it at their next "
+                      "message.")
+
+
+def _keep_stopped(parent: Agent, jobs: list[Job], batch: Batch, failed: VerificationError | None) -> None:
+    """Keep the sub-agents this batch stopped through no choice of the user's (kept.py): after a verification
+    failure, every one that had started and not finished (the one whose reply failed, minus that reply, and its
+    siblings); otherwise each whose own request failed. Not after Ctrl-C, a denial or a refusal by the provider."""
+    from .kept import snapshot
+
+    kept = getattr(parent, "kept", None)
+    if kept is None or batch.user_cancel.is_set():
+        return
+    pushed: list = []
+    new = []
+    for job in jobs:
+        if job.status in ("ok", "cut") or job.sub is None:
+            continue
+        if failed is not None:
+            own = isinstance(job.error, VerificationError)
+            reason = ("a reply of its failed verification and was discarded" if own
+                      else "a sibling sub-agent's reply failed verification, so the batch was stopped")
+            sibling = not own
+        elif job.backend_failed:
+            first = job.text.split("\n", 1)[0].removeprefix("failed: ").rstrip(".")
+            reason, sibling = f"its request failed ({first})", False
+        else:
+            continue
+        k = snapshot(job, reason, sibling=sibling, previous=job.resume)
+        if k is None:
+            continue
+        job.kept = k
+        new.append(k)
+        pushed += kept.keep(k)
+        job.status = "error"
+        job.text = job.text + KEPT_AFTER_FAILURE if failed is None else KEPT_RESULT.format(reason=_scrubbed(reason))
+    if pushed:
+        parent.ui.warn(f"  Kept sub-agents are capped at {len(kept.items)}: dropped the oldest "
+                       f"({', '.join(k.label for k in pushed)}).")
+    if new and parent.permissions.interactive:
+        names = ", ".join(k.label for k in new)
+        them = "it" if len(new) == 1 else "them"
+        parent.ui.info(f"  Kept {names}: stopped mid-task. Your next message asks whether to resume {them} "
+                       f"(or see /agents).")
+    if new and not parent.permissions.interactive:
+        from .kept import no_terminal_text
+
+        recorder = getattr(parent, "recorder", None)
+        parent.ui.warn(no_terminal_text(new, incognito=recorder is None or bool(getattr(recorder, "incognito", True))))
+
+
+def resume_kept(parent: Agent, items: list[KeptAgent]) -> list[tuple[KeptAgent, str, str]]:
+    """Run kept sub-agents as one batch, each from its kept conversation; returns (kept, outcome, text) for each
+    that ran, for the parent's note (kept.block). Those that finished or failed for good are dropped from
+    parent.kept; one stopped again is kept again (its newer state); one that never started stays as it was.
+    Raises like run_agents (VerificationError, ProviderRefusal, KeyboardInterrupt) after putting what finished
+    first into parent.resumed_parts, so the caller can still hand it on."""
+    jobs = []
+    for k in items:
+        call = ToolCall(AGENT_TOOL_NAME, {"description": k.description, "prompt": k.prompt, **k.settings},
+                        id=f"resume-{k.id}")
+        job = Job(call, k.kind, k.label, k.description, k.prompt, dict(k.settings), k.model or parent.model or "",
+                  resume=k)
+        if job.chosen:
+            parent.usage.set_detail(job.label, job.chosen)
+        parent.ui.tool(f"Agent [{job.display}] resuming: {k.description}")
+        jobs.append(job)
+    parts: list[tuple[KeptAgent, str, str]] = []
+    parent.resumed_parts = parts
+    batch = Batch()
+    error: BaseException | None = None
+    try:
+        _run_batch(parent, jobs, {}, batch)
+    except (VerificationError, ProviderRefusal) as e:  # Ctrl-C goes straight up: every one stays as it was kept
+        error = e
+    denied = batch.denied[0] if batch.denied is not None else None
+    for job in jobs:
+        k = cast(KeptAgent, job.resume)
+        if job.kept is not None:
+            parts.append((k, "stopped again; kept", job.text))
+        elif job.status in ("ok", "cut"):
+            status, text = _keep(parent, job)
+            parent.kept.drop(k.id, "resumed")
+            parts.append((k, "finished" if status == "ok" else "finished, report cut", escape_shh_tags(text)))
+        elif job.sub is None or error is not None or (denied is not None and job.label != denied):
+            # never started, or stopped by another's failure or denial: it stays as it was kept
+            if not job.alarms:
+                continue
+            parts.append((k, "stopped; still kept as before", ""))  # its protected changes are told all the same
+        else:
+            parent.kept.drop(k.id, "resumed")
+            parts.append((k, "stopped: the user denied a call" if job.status == "denied" else "failed",
+                          escape_shh_tags(job.text)))
+        if job.alarms:
+            warning = ProtectedRecord(AGENT_TOOL_NAME, job.alarms, source=job.label).warning()
+            parts[-1] = (k, parts[-1][1], parts[-1][2] + warning)
+    if error is not None:
+        raise error
+    return parts
 
 
 def _keep(parent: Agent, job: Job) -> tuple[str, str]:
@@ -1045,7 +1167,13 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
         board.set_backend(job.label, backend)  # the row's claims come from this backend's own session
         sub = job.sub = SubAgent(parent, job.kind, job.label, ui, main, cancel, backend=backend,
                                  settings=job.settings, batch=batch)
-        result = sub.run_turn(job.prompt)
+        if job.resume is not None:
+            restore_into(sub, job.resume)
+            result = sub.resume_turn(job.resume.resume_note())
+        else:
+            result = sub.run_turn(job.prompt)
+        if result.status == "backend_error" and not cancel.is_set():
+            job.backend_failed = True  # its own request failed (ChecksUnavailable included): kept for resume
         job.status, job.text = _outcome(result, sub, ui)
         if result.status == "denied" and sub._denial is not None and not sub._denial_capped:
             batch.denied = batch.denied or (job.label, sub._denial)
@@ -1068,6 +1196,7 @@ def _work(job: Job, parent: Agent, board: StatusBoard, main: MainThread, batch: 
     except BackendError as e:  # a request of one of its tools failed: this sub-agent fails, the rest go on
         failure = type(e).__name__
         job.status, job.text = "error", _failed(model_text(e), sub)
+        job.backend_failed = not cancel.is_set()
     except Exception as e:  # noqa: BLE001 - a bug in one sub-agent should not take the others down
         failure = type(e).__name__
         job.status, job.text = "error", _failed(f"the sub-agent crashed ({type(e).__name__}: {e})", sub)

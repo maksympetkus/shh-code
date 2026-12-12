@@ -649,7 +649,7 @@ def _child(spec: dict) -> int:
                 state["start"] = len(self.history)
             return real_turn(self, text)
 
-        agent_mod.Agent.run_turn = run_turn  # type: ignore[method-assign]
+        agent_mod.Agent.run_turn = run_turn  # type: ignore[method-assign,assignment]
         if spec.get("offline"):
             class Echo(Stub):
                 def chat_stream(self, messages, **kw):

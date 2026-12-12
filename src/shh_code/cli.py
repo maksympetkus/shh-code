@@ -155,6 +155,10 @@ HELP_TEXT = """Commands:
                    (fresh nonce, full report); the others attest again before their next request.
                    /attest status: each attested model's age, release, platform and GPUs. On Tinfoil
                    an attestation is used for at most 30 minutes before the next request re-attests
+  /agents          list the sub-agents that were stopped mid-task and kept (a reply failed verification,
+                   or a request failed); /agents resume [N|all] runs them on now, from their kept
+                   conversations, /agents drop [N|all] lets them go. Their reports (or partial work)
+                   reach the model with your next message
   /compact [TEXT]  replace the conversation so far with a summary written by the model
                    (TEXT: what the summary should keep); also happens on its own at 80% context
   /init            ask the model to write (or improve) AGENTS.md for this project (code mode)
@@ -311,7 +315,8 @@ def build_parser(mode: str = CODE, voice: bool = False) -> argparse.ArgumentPars
                         "the provider, settings.json: web.local_search) or off (settings.json: web.search)")
     p.add_argument("--web-fetch", dest="web_fetch", choices=("tinfoil-then-local", "tinfoil", "local", "off"),
                    help="where WebFetch goes: tinfoil-then-local (default; the local fallback is asked for "
-                        "separately), tinfoil, local or off (settings.json: web.fetch)")
+                        "separately), tinfoil, local or off (settings.json: web.fetch); an http:// URL fetched "
+                        "from this machine is tried as https:// first")
     p.add_argument("--no-web", dest="no_web", action="store_true",
                    help="no web search or fetch in this run (the model gets no web tools; settings.json: "
                         "\"web\": false). Nothing in settings.json or /web turns them back on")
@@ -600,7 +605,7 @@ def prices_main(argv: list[str], ui: UI, fetch=_fetch_prices) -> int:
 
     print(f"  websearch enclave: {usd(pricing.WEBSEARCH_PER_CALL)} per search, {usd(pricing.WEBFETCH_PER_CALL)} "
           f"per fetch, plus {usd(pricing.PII_FILTER_PER_CALL)} PII filter per search; the injection check "
-          f"({pricing.SAFEGUARD_MODEL}) is not estimated")
+          f"({pricing.SAFEGUARD_MODEL}, or {pricing.SAFEGUARD_MODEL_BEFORE} before websearch v0.6.0) is not estimated")
     if note := pricing.stale_note():
         print(f"  note: {note}")
     if not argv:
@@ -1570,7 +1575,7 @@ def _start_recording(args, agent, ui: UI, store, loaded, report: AttestationRepo
             _notice(ui, f"warning: {loaded.warning}")
         try:
             agent.restore(loaded.messages, loaded.todos, loaded.subagent_summaries, loaded.todos_now,
-                      earlier=earlier_messages(loaded))
+                      earlier=earlier_messages(loaded), kept=loaded.kept)
             _restore_web_taint(agent, loaded)
         except ValueError as e:
             writer.close()
@@ -1586,11 +1591,26 @@ def _start_recording(args, agent, ui: UI, store, loaded, report: AttestationRepo
             _notice(ui, resumed, "dim")
         else:
             ui.line(resumed)
+        _kept_notice(agent, ui, interactive)
     elif getattr(args, "session_id", None):
         _row(ui, "saving", "on", f"session {args.session_id}")
     else:
         _row(ui, "saving", "on", "encrypted, from the first turn")
     return ctx
+
+
+def _kept_notice(agent, ui: UI, interactive: bool) -> None:
+    """After -c, -r or /resume: say that the session has sub-agents stopped mid-task (kept.py) and what happens."""
+    items = getattr(getattr(agent, "kept", None), "items", None)
+    if not items:
+        return
+    n = len(items)
+    what = f"{n} sub-agent{'s were' if n != 1 else ' was'} stopped mid-task in this session and kept"
+    if interactive:
+        ui.warn(f"{what}: after your next message is verified you'll be asked whether to resume "
+                f"{'them' if n != 1 else 'it'} (/agents lists, resumes or drops them now).")
+    else:
+        ui.warn(f"{what}; without a terminal {'they stay' if n != 1 else 'it stays'} kept, not resumed.")
 
 
 def _restore_web_taint(agent, loaded) -> None:
@@ -1928,6 +1948,9 @@ def _repl_loop(agent, ui: UI, interactive: bool, input_fn: Callable[[str], str],
         if command == "/compact":
             _compact_command(rest, agent, ui)
             continue
+        if command == "/agents":
+            last_status = _agents_command(rest, agent, ui) or last_status
+            continue
         if command == "/mode":
             _mode_command(rest, agent, ui, sessions)
             continue
@@ -2036,8 +2059,49 @@ def _active_voice(sessions):
     return active(sessions)
 
 
-def _turn(agent, ui: UI, text: str) -> str | None:
-    """One REPL turn; the turn's status, or None after Ctrl-C (or Esc, escwatch.py)."""
+def _agents_command(rest: str, agent, ui: UI) -> str | None:
+    """/agents: the kept sub-agents (kept.py); /agents resume [N|all] runs them now, /agents drop [N|all]."""
+    from .kept import summary
+
+    kept = getattr(agent, "kept", None)
+    items = list(kept.items) if kept is not None else []
+    verb, _, which = rest.partition(" ")
+    verb, which = verb.strip().lower(), which.strip().lower() or "all"
+    if not verb or verb == "list":
+        if not items:
+            ui.info("No sub-agents are kept: one is kept when it stops mid-task because a reply failed "
+                    "verification or a request failed.")
+            return None
+        ui.line(f"Sub-agents stopped mid-task and kept ({len(items)}):")
+        for i, k in enumerate(items, 1):
+            ui.line(f"  {i}. {summary(k)}")
+            ui.info(f"     stopped: {k.reason}")
+        ui.info("  /agents resume [N|all] runs them on now; /agents drop [N|all] lets them go.")
+        return None
+    if verb not in ("resume", "drop"):
+        ui.warn("usage: /agents, /agents resume [N|all], /agents drop [N|all]")
+        return None
+    if which == "all":
+        chosen = items
+    elif which.isdigit() and 1 <= int(which) <= len(items):
+        chosen = [items[int(which) - 1]]
+    else:
+        ui.warn(f"No kept sub-agent {which!r}; /agents lists them." if items else "No sub-agents are kept.")
+        return None
+    if not chosen:
+        ui.info("No sub-agents are kept.")
+        return None
+    if verb == "drop" and kept is not None:
+        for k in chosen:
+            kept.drop(k.id, "dropped")
+        ui.info(f"Dropped {', '.join(k.label for k in chosen)}.")
+        return None
+    return _turn(agent, ui, "", kept_only=[k.id for k in chosen])
+
+
+def _turn(agent, ui: UI, text: str, *, kept_only: list[str] | None = None) -> str | None:
+    """One REPL turn; the turn's status, or None after Ctrl-C (or Esc, escwatch.py). kept_only: /agents resume,
+    a turn that only resumes those kept sub-agents (Agent.run_turn)."""
     esc = escwatch.Turn()
     new_turn = getattr(getattr(agent, "speech", None), "new_turn", None)
     if callable(new_turn):
@@ -2045,7 +2109,8 @@ def _turn(agent, ui: UI, text: str) -> str | None:
     stopped = True  # also on an exception: nothing queued is sent or run after it
     try:
         with escwatch.during_turn(esc, getattr(ui, "status", None)):
-            result = agent.run_turn(text)
+            result = agent.run_turn(text) if kept_only is None else agent.run_turn("", add=False,
+                                                                                    kept_only=kept_only)
         stopped = result.status not in QUEUE_GOES_ON
     except KeyboardInterrupt:
         ui.warn(escwatch.NOTICE if esc.fired else "Cancelled.")
@@ -2766,7 +2831,7 @@ def _session_command(command: str, rest: str, agent, ui: UI, interactive: bool, 
         if loaded.warning:
             ui.warn(f"warning: {loaded.warning}")
         agent.restore(loaded.messages, loaded.todos, loaded.subagent_summaries, loaded.todos_now,
-                      earlier=earlier_messages(loaded))
+                      earlier=earlier_messages(loaded), kept=loaded.kept)
         _restore_web_taint(agent, loaded)
     except (ValueError, SessionError) as e:
         if writer is not None:
@@ -2792,6 +2857,7 @@ def _session_command(command: str, rest: str, agent, ui: UI, interactive: bool, 
                 f"/ {model} (restart with -r {loaded.id[:8]} to use the saved ones).")
     ui.info(f"Resumed session {loaded.id}: {loaded.title or '(untitled)'} ({loaded.turns} earlier "
             f"turn{'' if loaded.turns == 1 else 's'}).")
+    _kept_notice(agent, ui, interactive)
 
 
 if __name__ == "__main__":  # pragma: no cover

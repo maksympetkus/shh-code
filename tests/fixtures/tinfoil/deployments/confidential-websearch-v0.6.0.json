@@ -1,0 +1,29 @@
+{
+    "snp_measurement": "dd0ac6fdc8019658661c8847e201a183120e10bc79b9bd98f270f213a45ae8bdfa1604ca9301eb2fdd2193bf0011825a",
+    "tdx_measurement": {
+        "rtmr1": "482d0a481acfdf35c0e90b17faf98d313b3d26e948ab34cb349e5cc7b49f9dee85b56c0e20db740832d122285fac8e4f",
+        "rtmr2": "688f6c0d8d92978c4f7ac6f08e3566c53767e4c0d0ab22c9f6bd03011e2b5db99be570970a90269a6d78d96ac477d616"
+    },
+    "firmware": {
+        "sev_snp": {
+            "type": "ovmf",
+            "version": "v0.0.4",
+            "sha256": "78c890175928167a1bc095d4bf3bb4ad81de80cd7e4e9e683477fc359119c1c4"
+        }
+    },
+    "vm_shape": {
+        "cpus": 8,
+        "memory_mb": 16384,
+        "gpus": 0,
+        "disks": 3
+    },
+    "cmdline": "readonly=on pci=realloc,nocrs modprobe.blacklist=nouveau nouveau.modeset=0 root=/dev/mapper/root roothash=72399940d5f095d1510035bd50baed7fbc2552a31c65938acff8bf352ad89398 tinfoil-config-hash=67d1656d92493703bd337881283827f3067f143b40cb515b378cc004e109b38e",
+    "hashes": {
+        "version": "v0.14.15",
+        "root": "72399940d5f095d1510035bd50baed7fbc2552a31c65938acff8bf352ad89398",
+        "initrd": "deb5ce956eea4dbd709cab140045e9234691109209fd215290417658184116ef",
+        "kernel": "91b9c7979e00d4703cbabf9f6872639d23b1b60df88b971a7d49f11603ba4346",
+        "raw": "7a0225578f8906003a29886c7613142cc5a5d857dd2b8582920115c704c37997"
+    },
+    "config": "Y3ZtLXZlcnNpb246IDAuMTQuMTUKY3B1czogOAptZW1vcnk6IDE2Mzg0Cgpjb250YWluZXJzOgogIC0gbmFtZTogIndlYnNlYXJjaC1tY3AiCiAgICBpbWFnZTogImdoY3IuaW8vdGluZm9pbHNoL2NvbmZpZGVudGlhbC13ZWJzZWFyY2hAc2hhMjU2OjBhYmMyMjJhYzE4Mzc0OTIzMDQ3N2E3YzFlMTQ4MWMxMTE4NWY4ZjJkNWJmMzNjOTZmYmRkYzZhYWE2MGQxZTQiICMgdjAuNi4wCiAgICByZXN0YXJ0OiBhbHdheXMKICAgIG5ldHdvcmtzOiBbd2ViXQogICAgZW52OgogICAgICAtIFNBRkVHVUFSRF9NT0RFTDogImRlY2lzaW9uLWxhcmdlIgogICAgICAtIFBJSV9FTkNMQVZFOiAicGlpLWZpbHRlci50aW5mb2lsLnNoIgogICAgICAtIFBJSV9SRVBPOiAidGluZm9pbHNoL2NvbmZpZGVudGlhbC1waWktY3B1IgogICAgICAtIENPTlRST0xfUExBTkVfVVJMOiAiaHR0cHM6Ly9hcGkudGluZm9pbC5zaCIKICAgICAgLSBVU0FHRV9SRVBPUlRFUl9JRDogIndlYnNlYXJjaC1tY3AiCiAgICBzZWNyZXRzOgogICAgICAtIEVYQV9BUElfS0VZCiAgICAgIC0gVElORk9JTF9BUElfS0VZCiAgICAgIC0gVVNBR0VfUkVQT1JURVJfU0VDUkVUCiAgICAgIC0gVVNBR0VfQ09OVEVYVF9TRUNSRVQKICAgICAgLSBNRVRSSUNTX0FQSV9LRVkKCm5ldHdvcmtzOgogIHdlYjoKICAgIGVncmVzczogb3BlbgoKc2hpbToKICB1cHN0cmVhbS1wb3J0OiA4MDg5CiAgcGF0aHM6CiAgICAtIC9tY3AKICAgIC0gL2hlYWx0aAogICAgLSAvbWV0cmljcwogIGF1dGhlbnRpY2F0ZWQ6IHRydWUKICBhdXRoZW50aWNhdGVkLWVuZHBvaW50czoKICAgIC0gL21jcAogICAgLSAvbWV0cmljcwo="
+}

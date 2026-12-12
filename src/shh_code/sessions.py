@@ -47,7 +47,11 @@ kept messages were already saved before it, so a printed transcript does not sho
 notes a change to the saved memories (memory.py), for /audit. A
 "model_switch" record ({"from", "to", "backend", "attestation", "time"}) says the conversation moved to
 another model; the loaded meta["model"] is the model in use at the end (meta["started_model"] keeps the
-first one when they differ). Timestamps are stored as UTC ISO strings ("2026-10-07T12:03:00Z") and shown
+first one when they differ). A "kept_agent" record either keeps a sub-agent that was stopped mid-task
+({"action": "keep", "agent": {...}}: its conversation after the system prompt, todo list, tools used, files read and
+changed, kind, label, model, settings, original prompt and the parent's Agent call id; see kept.py), replacing an
+earlier one with the same id, or drops one ({"action": "drop", "id", "why"}); LoadedSession.kept holds those still
+kept at the end, oldest first. Timestamps are stored as UTC ISO strings ("2026-10-07T12:03:00Z") and shown
 in local time with the UTC offset (display_time).
 
 A writer holds an exclusive flock on its file for as long as it is open; readers take a shared one,
@@ -135,7 +139,7 @@ _ID_RE = re.compile(r"^[0-9a-f]{16}$")
 _PREFIX_RE = re.compile(r"^[0-9a-f]{1,16}$")
 
 RECORD_TYPES = ("meta", "message", "subagent_summary", "usage", "audit", "rename", "todos", "compaction",
-                "model_switch", "memory")
+                "model_switch", "memory", "kept_agent")
 MESSAGE_ROLES = ("system", "user", "assistant", "tool")
 # dict keys a record must never carry, at any depth
 _FORBIDDEN_KEY_RE = re.compile(
@@ -532,6 +536,18 @@ def _validate(rec: dict, index: int) -> None:
             raise SessionError("a compaction record's kept_saved must count some of its kept messages")
     if t == "model_switch" and not (isinstance(rec.get("to"), str) and rec["to"]):
         raise SessionError("a model_switch record needs the model it switched to")
+    if t == "kept_agent":
+        action = rec.get("action")
+        agent = rec.get("agent")
+        if action == "keep":
+            kept_msgs = agent.get("messages") if isinstance(agent, dict) else None
+            if not (isinstance(agent, dict) and isinstance(agent.get("id"), str) and isinstance(kept_msgs, list)
+                    and all(isinstance(m, dict) and m.get("role") in MESSAGE_ROLES and m.get("role") != "system"
+                            for m in kept_msgs)):
+                raise SessionError("a kept_agent keep record needs the agent's id and its messages, none of them a "
+                                   "system message")
+        elif not (action == "drop" and isinstance(rec.get("id"), str)):
+            raise SessionError("a kept_agent record is either a keep with the agent or a drop with its id")
     if t == "memory" and not (rec.get("action") in ("add", "update", "delete") and isinstance(rec.get("id"), str)):
         raise SessionError("a memory record needs an action (add, update, delete) and the memory's id")
 
@@ -749,6 +765,7 @@ class LoadedSession:
     audits: list[dict] = field(default_factory=list)
     todos: list | None = None
     todos_now: str | None = None  # the todo list's "now" note
+    kept: list[dict] = field(default_factory=list)  # sub-agents stopped mid-task and still kept (kept.py)
     # what was said over the whole session, for showing it: every message in order (those a compaction
     # replaced included) with {"type": "compaction" | "model_switch", ...} markers in between
     transcript: list[dict] = field(default_factory=list)
@@ -848,6 +865,12 @@ def _digest_records(sid: str, path: Path, mode: str, records: list[dict]) -> Loa
             out.audits.append({"type": "compaction", **light})
         elif t == "memory":
             out.audits.append({"type": "memory", **body})
+        elif t == "kept_agent":
+            if body.get("action") == "keep" and isinstance(body.get("agent"), dict):
+                agent = body["agent"]
+                out.kept = [k for k in out.kept if k.get("id") != agent.get("id")] + [agent]
+            elif body.get("action") == "drop":
+                out.kept = [k for k in out.kept if k.get("id") != body.get("id")]
         elif t == "model_switch":
             out.transcript.append({"type": "model_switch", **body})
             out.audits.append({"type": "model_switch", **body})

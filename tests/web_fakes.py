@@ -100,7 +100,9 @@ class FakeWeb:
     """Stands in for webtools.WebBackends. `sent` lists every operation that would have left the machine."""
 
     def __init__(self, *, hits=None, page=None, verify_error=None, tinfoil_fetch_error=None, provider="Brave",
-                 proxy=None):
+                 proxy=None, local_errors=None):
+        """local_errors: {url: WebError} raised by local_fetch for that URL, after recording the attempt (a refused
+        connection or a failed TLS handshake still sends packets, but no request)."""
         self.hits = hits if hits is not None else [
             SearchHit("Example", "https://example.org/", "an example snippet"),
             SearchHit("Other", "https://other.example/x", "another snippet")]
@@ -110,6 +112,7 @@ class FakeWeb:
         self.tinfoil_fetch_error = tinfoil_fetch_error
         self.provider = provider
         self.proxy = proxy
+        self.local_errors = dict(local_errors or {})
         self.sent = []
         self.verified = 0
 
@@ -133,6 +136,8 @@ class FakeWeb:
 
     def local_fetch(self, url, *, allow_http, cancelled=None, **kw):
         self.sent.append(("local_fetch", url, allow_http, *([kw] if kw else [])))
+        if url in self.local_errors:
+            raise self.local_errors[url]
         return self.page
 
     def local_proxy(self, url):

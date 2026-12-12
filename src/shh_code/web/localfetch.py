@@ -58,6 +58,16 @@ the decoded bytes and a decompression bomb stops at the cap; other codings are r
 Content-Encoding on a body that is plainly text is ignored.
 An internationalised host name is checked and connected to in its ASCII (punycode) form.
 Guard refusals raise WebBlocked before any network access; other failures raise WebError.
+
+For the tool layer's upgrade of plain http:// URLs (webtools: an http URL fetched from this machine is tried as
+https first, https_upgrade() gives the URL), a failure of an https request before any answer came back is marked
+with WebError.https_failed, a short fixed reason: "connection refused" or "connection reset" (connection_cut,
+while connecting), "TLS handshake failed" (an SSL error while connecting, e.g. a server without TLS on that
+port: WRONG_VERSION_NUMBER, "record layer failure" through the sbx proxy, seen live 2026-12-11), "certificate not
+trusted", "timed out connecting" (httpx.ConnectTimeout: TCP or the TLS handshake), and "the proxy could not
+connect to it" (a CONNECT answered 502, 503 or 504). Nothing else is: not an HTTP status, a read timeout or reset
+after connecting, a DNS failure, a guard refusal, or a proxy's policy refusal (403, 407), and not a failure on a
+redirect hop (`sent` is set then). Only on such a mark may the tool layer offer plain http.
 """
 from __future__ import annotations
 
@@ -66,6 +76,7 @@ import ipaddress
 import queue
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -541,26 +552,71 @@ def _hop(current: str, hop: int, hop_http: bool, requested: str, www_hops: list[
         except WebError as e:  # raised on an answer: this request went out
             e.sent = True
             raise
-        except httpx.TimeoutException:
-            raise WebError(f"timed out fetching {host}{via}", kind="timeout") from None
+        except httpx.TimeoutException as e:
+            raise _https_failed(WebError(f"timed out fetching {host}{via}", kind="timeout"), u,
+                                "timed out connecting" if isinstance(e, httpx.ConnectTimeout) else "") from None
         except httpx.ProxyError as e:  # the proxy answered the CONNECT with an error status
-            raise _connect_refused(host, proxy or "", e) from None
+            # 502/503/504: the proxy could not reach the site's port, as a refused or timed-out connect would show
+            unreachable = re.match(r"\s*50[234]\b", str(e)) is not None
+            raise _https_failed(_connect_refused(host, proxy or "", e), u,
+                                "the proxy could not connect to it" if unreachable else "") from None
         except httpx.HTTPError as e:
+            connecting = isinstance(e, httpx.ConnectError)  # the TLS handshake is part of connecting
             cut = connection_cut(host, e, via)
             if cut is not None:
-                raise cut from None
+                raise _https_failed(cut, u, f"connection {cut_how(e)}" if connecting else "") from None
             msg = str(e)
             if "CERTIFICATE_VERIFY_FAILED" in msg:
                 if proxy and any(m in msg for m in _UNKNOWN_ISSUER):
-                    raise WebError(f"the TLS certificate shown for {host}{via} comes from an issuer this machine "
-                                   "does not trust, so nothing was read; this is possibly a network-policy "
-                                   "interception (a proxy or firewall presenting its own certificate), not "
-                                   "necessarily the site", kind="TLS failure: possible interception") from None
+                    raise _https_failed(WebError(
+                        f"the TLS certificate shown for {host}{via} comes from an issuer this machine does not "
+                        "trust, so nothing was read; this is possibly a network-policy interception (a proxy or "
+                        "firewall presenting its own certificate), not necessarily the site",
+                        kind="TLS failure: possible interception"), u, "certificate not trusted") from None
                 also = f" or of the proxy {_proxy_host(proxy)}" if proxy else ""
-                raise WebError(f"the TLS certificate of {host}{also} could not be verified, so nothing was "
-                               "read (a proxy that intercepts or blocks the site does this too)",
-                               kind="TLS failure") from None
+                raise _https_failed(WebError(f"the TLS certificate of {host}{also} could not be verified, so "
+                                             "nothing was read (a proxy that intercepts or blocks the site does this "
+                                             "too)", kind="TLS failure"), u, "certificate not trusted") from None
+            if connecting and any(isinstance(c, ssl.SSLError) for c in _causes(e)):
+                raise _https_failed(WebError(f"the TLS handshake with {host}{via} failed ({_ssl_reason(e)}), so "
+                                             "nothing was sent", kind="TLS failure"), u, "TLS handshake failed") \
+                    from None
             raise WebError(f"network error fetching {host}{via} ({type(e).__name__})", kind="network error") from None
+
+
+def _https_failed(e: WebError, u: httpx.URL, reason: str) -> WebError:
+    """`e`, marked as an https request that failed before any answer (WebError.https_failed) when `reason` is
+    set and the URL is https."""
+    if reason and u.scheme == "https":
+        e.https_failed = reason
+    return e
+
+
+def _ssl_reason(e: BaseException) -> str:
+    """The SSL library's reason for a failed handshake ("WRONG_VERSION_NUMBER", "record layer failure"), short."""
+    for c in _causes(e):
+        if isinstance(c, ssl.SSLError):
+            reason = getattr(c, "reason", None) or str(c)
+            return re.sub(r"\s*\(_ssl\.c:\d+\)", "", str(reason))[:80]
+    return "SSL error"  # pragma: no cover - only called with an SSLError in the chain
+
+
+def https_upgrade(url: str) -> str | None:
+    """The https:// form of a plain http:// URL, on the same host, else None. An explicit port is kept
+    (http://host:8080/ -> https://host:8080/: the same service, asked to speak TLS; a server without TLS there
+    fails the handshake and the caller may fall back), except the http default, which maps to the https default
+    (http://host:80/ -> https://host/). The rest of the URL is kept exactly as written."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() != "http" or not parts.netloc or not url[:7].lower() == "http://":
+        return None
+    netloc = parts.netloc
+    if port == 80:
+        netloc = netloc[:netloc.rindex(":")]
+    return "https://" + netloc + url[7 + len(parts.netloc):]
 
 
 _UNKNOWN_ISSUER = ("self-signed certificate in certificate chain", "self signed certificate in certificate chain",
@@ -735,22 +791,26 @@ def _causes(e: BaseException) -> Iterable[BaseException]:
 _CUT_WORDS = (("connection refused", "refused"), ("connection reset", "reset"), ("reset by peer", "reset"))
 
 
+def cut_how(e: BaseException) -> str:
+    """"refused" or "reset" when the connection was refused or reset (anywhere in the cause chain), else ""."""
+    for cur in _causes(e):
+        if isinstance(cur, ConnectionRefusedError):
+            return "refused"
+        if isinstance(cur, ConnectionResetError):
+            return "reset"
+        low = str(cur).lower()
+        how = next((w for phrase, w in _CUT_WORDS if phrase in low), "")
+        if how:
+            return how
+    return ""
+
+
 def connection_cut(host: str, e: BaseException, via: str = "") -> FirewallBlocked | None:
     """A connection to `host` that was refused or reset before any answer (what a firewall that is not a proxy
     does, and also a site that is down): a FirewallBlocked of the GENERIC kind, worded as maybe a firewall.
     Through a proxy (`via` set) only a reset counts: a refused connection there is the proxy itself not
     answering, which says nothing about the host."""
-    how = ""
-    for cur in _causes(e):
-        if isinstance(cur, ConnectionRefusedError):
-            how = "refused"
-        elif isinstance(cur, ConnectionResetError):
-            how = "reset"
-        else:
-            low = str(cur).lower()
-            how = next((w for phrase, w in _CUT_WORDS if phrase in low), "")
-        if how:
-            break
+    how = cut_how(e)
     if not how or (via and how == "refused"):
         return None
     return FirewallBlocked(f"couldn't reach {host}{via} (connection {how}); if a firewall blocks it, allow it and "

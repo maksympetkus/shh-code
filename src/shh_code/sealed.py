@@ -71,6 +71,7 @@ ALLOWED_COMMANDS: dict[str, str] = {
     "/audit": "this run's records, from memory",
     "/usage": "from memory",
     "/todos": "from memory",
+    "/agents": "kept sub-agents, from memory; resuming one sends only to attested enclaves",
     "/plan": "from memory (the same as /todos)",
     "/model": "attests the new model's enclave (allowed hosts only); never saved as the default",
     "/effort": "never saved as the default",

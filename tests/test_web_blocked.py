@@ -376,7 +376,7 @@ def test_without_a_terminal_nothing_waits_and_the_model_names_the_command(tmp_pa
     agent, model, fake, prompts, out = make(tmp_path, {"go": [("", [fetch_call("c1")]), ("done", [])]},
                                             web=web, interactive=False)
     web.permissions = agent.permissions
-    agent.permissions.always.add("WebFetch via local")  # an earlier "always": the fetch itself may go
+    agent.permissions.always.add("WebFetch from this machine")  # an earlier "always": the fetch itself may go
     r = agent.run_turn("go")
     assert r.status == "done" and prompts == []
     text = tool_results(agent)[0]

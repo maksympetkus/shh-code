@@ -95,6 +95,7 @@ from .backends.base import (
 from .backends.sampling import SamplingError, check_effort, reasoning_params
 from .batchbox import STEP_NOT_RUN, BatchBox, start_line
 from .instructions import INSTRUCTION_WARNING, InstructionTree, is_instruction_file
+from .kept import KeptAgents, offer as kept_offer
 from .memory import TOOL_NAMES as MEMORY_TOOL_NAMES, WRITE_TOOLS as MEMORY_WRITE_TOOLS, CommittedInterrupt
 from .permissions import APPROVED_BY_USER, GATED_TOOLS, USER_DENIED, USER_REFUSALS, Permissions
 from .preview import (
@@ -559,6 +560,9 @@ class Agent:
         self.verification_log: list[dict] = []
         # reports sub-agents handed back to this agent (what the model received, not their transcripts)
         self.subagent_reports: list[dict] = []
+        # sub-agents stopped mid-task through no choice of the user's, kept for resuming (kept.py; main agent)
+        self.kept = KeptAgents(self)
+        self.resumed_parts: list = []  # (kept, outcome, text) of the last resumed batch, for the parent's note
         # enclaves of other models first attested during this turn for a sub-agent (recorder.attestation_facts
         # plus "for": the sub-agent's label); the turn's audit record lists them
         self.attested_log: list[dict] = []
@@ -677,6 +681,7 @@ class Agent:
         self._lazy_noted: set[str] = set()  # files whose "not loaded" note was given in this conversation
         self._lazy_chars = 0  # of the lazy-load budget used
         self._protected = {}  # the last conversation's calls: their late changes are not this one's to hear
+        self.kept.clear()  # its kept sub-agents stay in its own session record
 
     def sync_lazy_instructions(self) -> None:
         """After the history was replaced (resume, compaction): which lazily loaded instruction files it holds,
@@ -723,7 +728,8 @@ class Agent:
         return {"files": list(found.loaded), "changes": changes, "line": line}
 
     def restore(self, messages: list[dict], todos: list | None = None, reports: list[dict] | None = None,
-                todos_now: str | None = None, earlier: list[dict] | None = None) -> None:
+                todos_now: str | None = None, earlier: list[dict] | None = None,
+                kept: list[dict] | None = None) -> None:
         """Continue a saved conversation: a fresh system prompt, then the saved messages as they were sent before,
         except that a <shh_code_note> tag in tool output is defused (_defuse_saved_notes). A conversation with
         native tool calls cannot go to a backend that emulates them."""
@@ -744,6 +750,11 @@ class Agent:
                     highest = max(highest, int(i[5:]))
         self._call_counter = max(self._call_counter, highest)
         self._restore_reports(messages, reports or [])
+        self.kept.load(kept)  # the sub-agents stopped mid-task in it (LoadedSession.kept), offered at the next message
+        for k in self.kept.items:
+            n = k.label.rpartition("#")[2]
+            if n.isdigit():
+                self._agent_seq = max(self._agent_seq, int(n))
         # web content in the saved messages; callers add what the session's audit records say (session_tainted)
         self.web_tainted = any(WEB_RESULT_OPEN in str(m.get("content") or "") for m in messages)
         if todos:
@@ -1026,11 +1037,18 @@ class Agent:
         if self.parent_agent is not None:
             self.parent_agent.mark_web_tainted()
 
-    def run_turn(self, user_text: str) -> TurnResult:
+    def run_turn(self, user_text: str, *, add: bool = True, kept_only: list[str] | None = None) -> TurnResult:
+        """One turn on `user_text`. add=False: nothing is added for it (a sub-agent going on from a kept
+        conversation, SubAgent.resume_turn; /agents resume). kept_only (main agent): resume these kept sub-agents
+        (kept.py) and end there, without a reply of the model's; their reports wait in the history for the next
+        message."""
         # a sub-agent of the last turn that went on after its result went in: after the user's own words, as a
         # note shh-code wrote (tools.note_block), never in front of them as if the user had typed it
         late = self._late_warnings()
-        self._add_user(f"{user_text}\n\n{note_block(late)}" if late else user_text)
+        if add:
+            self._add_user(f"{user_text}\n\n{note_block(late)}" if late else user_text)
+        elif late:
+            self._add_user(note_block(late))
         if self.depth == 0:
             self._turn_text = user_text
         self._agent_results = {}
@@ -1055,7 +1073,12 @@ class Agent:
                 self.web.new_turn()
         result = None
         try:
-            result = self._run_native_turn() if self.native else self._run_emulated_turn()
+            # kept sub-agents first (kept.offer): attested again, asked about, resumed or dropped
+            if self.depth == 0 and (self.kept or kept_only is not None):
+                result = kept_offer(self, kept_only)
+            if result is None:
+                result = (TurnResult("done") if kept_only is not None
+                          else self._run_native_turn() if self.native else self._run_emulated_turn())
             if result.status == "cancelled":
                 from .recorder import _defer_sigint
 

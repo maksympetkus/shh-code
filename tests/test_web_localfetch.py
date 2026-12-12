@@ -839,3 +839,106 @@ def test_interleave_order():
     assert localfetch._interleave(["a::1", "a::2", "1.1.1.1", "2.2.2.2", "3.3.3.3"]) == \
         ["a::1", "1.1.1.1", "a::2", "2.2.2.2", "3.3.3.3"]
     assert localfetch._interleave(["1.1.1.1", "a::1"]) == ["1.1.1.1", "a::1"]
+
+
+# --- what counts as https failing (for the upgrade of an http:// URL, webtools._fetch_from_here) ---------------
+
+def _failing(exc):
+    def boom(request):
+        raise exc
+    return lambda *a: httpx.MockTransport(boom)
+
+
+def _refused_error():
+    try:
+        raise ConnectionRefusedError(111, "Connection refused")
+    except ConnectionRefusedError as cause:
+        try:
+            raise httpx.ConnectError("[Errno 111] Connection refused") from cause
+        except httpx.ConnectError as e:
+            return e
+
+
+def _tls_error():
+    import ssl
+
+    try:
+        raise ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1000)")
+    except ssl.SSLError as cause:
+        try:
+            raise httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1000)") from cause
+        except httpx.ConnectError as e:
+            return e
+
+
+@pytest.mark.parametrize("exc, reason", [
+    (_refused_error(), "connection refused"),
+    (httpx.ConnectError("[Errno 104] Connection reset by peer"), "connection reset"),
+    (_tls_error(), "TLS handshake failed"),
+    (httpx.ConnectError("[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: certificate has expired"),
+     "certificate not trusted"),
+    (httpx.ConnectTimeout("timed out"), "timed out connecting"),
+])
+def test_transport_and_tls_failures_of_https_are_marked(exc, reason):
+    with pytest.raises(WebError) as e:
+        fetch("https://e.org/", resolver=lambda h, p: [PUBLIC], transport_factory=_failing(exc))
+    assert e.value.https_failed == reason and not e.value.sent
+    if reason == "TLS handshake failed":
+        assert e.value.kind == "TLS failure" and "WRONG_VERSION_NUMBER" in str(e.value)
+    # the same failure on plain http is not an https failure
+    with pytest.raises(WebError) as e:
+        fetch("http://e.org/", allow_http=True, resolver=lambda h, p: [PUBLIC], transport_factory=_failing(exc))
+    assert e.value.https_failed == ""
+
+
+@pytest.mark.parametrize("exc", [httpx.ReadTimeout("slow"), httpx.ReadError("[Errno 104] Connection reset by peer"),
+                                 httpx.ConnectError("refused")])
+def test_failures_after_connecting_or_unexplained_are_not_https_failures(exc):
+    with pytest.raises(WebError) as e:
+        fetch("https://e.org/", resolver=lambda h, p: [PUBLIC], transport_factory=_failing(exc))
+    assert e.value.https_failed == ""
+
+
+def test_an_https_answer_of_any_status_is_https_working():
+    for status in (404, 500):
+        with pytest.raises(WebError) as e:
+            get(Net(pages={"https://e.org/": httpx.Response(status)}), "https://e.org/")
+        assert e.value.kind == f"http status {status}" and e.value.sent and e.value.https_failed == ""
+
+
+def test_a_failure_on_a_redirect_hop_is_not_an_https_failure():
+    calls = []
+
+    def factory(host, address, proxy):
+        calls.append(host)
+        if len(calls) == 1:
+            return httpx.MockTransport(lambda r: httpx.Response(301, headers={"location": "https://e.org/b"}))
+        return _failing(_tls_error())()
+    with pytest.raises(WebError) as e:
+        fetch("https://e.org/", resolver=lambda h, p: [PUBLIC], transport_factory=factory)
+    assert e.value.sent and e.value.https_failed == "TLS handshake failed"  # sent: webtools does not fall back
+
+
+def test_a_proxy_that_cannot_reach_the_port_is_an_https_failure(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    for status, reason in (("502 Bad Gateway", "the proxy could not connect to it"), ("403 Forbidden", "")):
+        with pytest.raises(WebError) as e:
+            fetch("https://e.org/", resolver=lambda h, p: [PUBLIC], transport_factory=_failing(httpx.ProxyError(status)))
+        assert e.value.https_failed == reason
+
+
+@pytest.mark.parametrize("url, upgraded", [
+    ("http://example.com", "https://example.com"),
+    ("http://example.com/a/b?q=1#frag", "https://example.com/a/b?q=1#frag"),
+    ("HTTP://Example.com/x", "https://Example.com/x"),
+    ("http://example.com:8080/x", "https://example.com:8080/x"),  # the explicit port is kept
+    ("http://example.com:80/x", "https://example.com/x"),  # the http default maps to the https default
+    ("http://example.com:443/", "https://example.com:443/"),
+    ("http://[2001:4860:4860::8888]:80/", "https://[2001:4860:4860::8888]/"),
+    ("http://[2001:4860:4860::8888]:8080/", "https://[2001:4860:4860::8888]:8080/"),
+    ("https://example.com/", None),
+    ("ftp://example.com/", None),
+    ("http://example.com:99999/", None),
+])
+def test_https_upgrade(url, upgraded):
+    assert localfetch.https_upgrade(url) == upgraded

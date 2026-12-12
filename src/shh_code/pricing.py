@@ -18,8 +18,10 @@ one billable websearch event for every search *and* every fetch tools/call made 
 time, so a WebFetch through the enclave is priced like a WebSearch. We always ask for the PII check, which runs
 the "pii-filter" model on the query of each search (requestPrice 0.0002; the enclave counts one billable filter
 request per search, fetches have no PII check). We also always ask for the prompt-injection check, which runs
-gpt-oss-safeguard-120b (0.15 in / 0.60 out per million tokens) over search results and fetched pages; the
-enclave does not tell us how many tokens that used, so that part is left out and the web figures are a floor.
+a Tinfoil model over search results and fetched pages: decision-large (0.40 per million input tokens, no output
+charge) from websearch v0.6.0, gpt-oss-safeguard-120b (0.15 in / 0.60 out) before it; prices read on
+2026-12-11. The enclave does not tell us how many tokens that used, so that part is left out and the web
+figures are a floor.
 Only calls that came back are counted; a call that failed inside the enclave may still be billed.
 """
 from __future__ import annotations
@@ -51,7 +53,8 @@ WEBSEARCH_PER_CALL: float | None = 0.05
 WEBFETCH_PER_CALL: float | None = 0.05
 PII_FILTER_PER_CALL: float | None = 0.0002  # "pii-filter" requestPrice, once per Tinfoil search (we force the check)
 # the injection check's model, for the record only: its token counts are not reported, so it is not in the estimate
-SAFEGUARD_MODEL = "gpt-oss-safeguard-120b"
+SAFEGUARD_MODEL = "decision-large"  # websearch v0.6.0 and later
+SAFEGUARD_MODEL_BEFORE = "gpt-oss-safeguard-120b"  # websearch releases before v0.6.0
 
 
 def stale_note(today: datetime.date | None = None) -> str:

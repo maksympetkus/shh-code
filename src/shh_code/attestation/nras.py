@@ -1,7 +1,13 @@
 """NVIDIA GPU attestation through NRAS (NVIDIA Remote Attestation Service).
 
-The attestation's nvidia_payload ({"nonce", "evidence_list", "arch"}) is posted
-verbatim to NRAS, which answers [["JWT", overall_token], {"GPU-0": token, ...}].
+The attestation's nvidia_payload ({"nonce", "evidence_list", "arch"}, plus
+"claims_version": "4.0") is posted verbatim to NRAS's v4 GPU endpoint, which
+answers [["JWT", overall_token], {"GPU-0": token, ...}]. Version 4 is what
+NVIDIA's own attestation SDK requests (nv-attestation-sdk-cpp gpu/verify.cpp,
+/v4/attest/gpu with claims version 4.0, the only one it supports); the v3
+endpoint refuses Blackwell evidence in the newer NVDAOD opaque-data form
+(error 4024, "requires a newer claims version") and so fails the whole set.
+The per-GPU claims checked below are the same in both versions.
 Every token is an ES384 JWT; we verify each signature against NVIDIA's JWKS
 (fetched from the NRAS host over TLS), then the claims: issuer, validity window,
 nonce, the overall result, and per GPU secure boot, debug status, measurement
@@ -30,7 +36,8 @@ from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 from .. import jsondepth, neterr
 from . import netretry
 
-NRAS_URL = "https://nras.attestation.nvidia.com/v3/attest/gpu"
+NRAS_URL = "https://nras.attestation.nvidia.com/v4/attest/gpu"
+CLAIMS_VERSION = "4.0"  # sent in the payload; v4 is NVIDIA SDK's only claims version
 JWKS_URL = "https://nras.attestation.nvidia.com/.well-known/jwks.json"
 # how the user is told either is not answering (netretry.Unanswered.service)
 NRAS_SERVICE = "NVIDIA's GPU attestation service (nras.attestation.nvidia.com)"

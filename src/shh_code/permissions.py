@@ -27,9 +27,10 @@ answer "no, and stop" (escwatch.EscWatcher.ask reads the answer key by key for t
 question appeared never answer it; without the Esc watcher input_fn reads it as before).
 
 WebSearch and WebFetch ask through ask() instead of check(): one question per outgoing query or URL, with
-"always" scoped to a (tool, backend) pair such as "WebFetch via tinfoil", and some questions (a plain http://
-page fetched from this machine, the local fallback of a failed Tinfoil fetch) that "always" cannot answer
-(see web/webtools.py). --yes never answers a web question, so a web call without a terminal is denied.
+"always" scoped to a (tool, backend) pair such as "WebFetch via tinfoil" ("WebFetch from this machine" for the
+local route and the local fallback alike), and some questions (a plain http:// page fetched from this machine, a
+URL with personal details, a redirect to another host) that "always" cannot answer (see web/webtools.py).
+--yes never answers a web question, so a web call without a terminal is denied.
 check(once=True) does the same for a tool call: the memory writes after web content, and a change to an
 instruction file, to a file read or run outside the sandbox (sandbox.persistence_reason) or inside a .git
 directory, whatever --yes, auto mode or an earlier "always" said (agent.py).
@@ -355,6 +356,32 @@ class Permissions:
                 refusal = _refusal(answer)
                 if refusal:
                     return Decision(False, refusal)
+
+    def ask_yes_no(self, detail: str, question: str) -> bool | None:
+        """A plain yes or no that is not about a tool call (kept.py: resume the sub-agents stopped mid-task?): True,
+        False, or None for no answer (no terminal, Esc, an empty answer, Ctrl-D), which the caller takes as "not
+        now" rather than as a no. --yes, auto mode and "always" never answer it, and keys typed ahead never do
+        either (_show_detail, _answer). Raises KeyboardInterrupt on Ctrl-C like ask()."""
+        with self.lock:
+            if not self.interactive:
+                return None
+            if self.before_ask is not None:
+                try:
+                    self.before_ask()
+                except Exception:  # noqa: BLE001 - a speech problem must never decide a question
+                    pass
+            prompt = self._show_detail(detail) + self._encodable(f"{question} [y]es / [n]o: ")
+            while True:
+                try:
+                    answer = self._answer(prompt)
+                except EOFError:
+                    return None
+                if answer in ("y", "yes"):
+                    return True
+                if answer in ("n", "no"):
+                    return False
+                if answer in ("", ESC):
+                    return None
 
     def choose(self, detail: str, question: str, options: tuple[tuple[str, str, str], ...], default: str) -> str:
         """A question with more answers than yes and no (a blocked web request: retry, skip, skip all).

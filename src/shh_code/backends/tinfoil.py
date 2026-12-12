@@ -488,7 +488,7 @@ def layout_failure(model: str, new_layout: dict[str, str]) -> str:
     user did nothing wrong, and support is planned but not released."""
     n = len(new_layout)
     return (f"every {model} enclave now uses {tfa.LAYOUT_UNSUPPORTED} ({n} skipped); nothing was sent. Tinfoil has "
-            "moved them to a collateral format this version of shh-code does not know, so there is nothing to fix on "
+            "moved them to an attestation format this version of shh-code does not know, so there is nothing to fix on "
             "your side but updating shh-code once a version that verifies it is out")
 
 
@@ -583,7 +583,7 @@ class HostCooldown:
         self._refused: dict[str, float] = {}
         # hosts found on a collateral layout this version can't verify (tfa.UnsupportedLayout): not fetched
         # again for the rest of the run, since a host does not move back to the old layout
-        self._layout: set[str] = set()
+        self._layout: dict[str, str] = {}  # host -> the short reason it was skipped
         # the last host list a router gave for each model in this run, used while no router answers
         self._listed: dict[str, list[str]] = {}
         # models whose next attestation forgets which of their hosts failed (start_over)
@@ -645,15 +645,16 @@ class HostCooldown:
                 self._refused.pop(h, None)
             return True
 
-    def note_layout(self, host: str) -> None:
+    def note_layout(self, host: str, reason: str = tfa.LAYOUT_SKIP_REASON) -> None:
         """`host` served an attestation in a layout this version can't verify: skipped, without fetching it
         again, for the rest of the run (and by every clone)."""
         with self._lock:
-            self._layout.add(host)
+            self._layout[host] = reason
 
-    def layout(self, host: str) -> bool:
+    def layout(self, host: str) -> str | None:
+        """The short reason `host` was skipped for a layout or key this version can't use, or None."""
         with self._lock:
-            return host in self._layout
+            return self._layout.get(host)
 
     def note_refused(self, host: str) -> None:
         """`host` runs a release line (or GPU count) not pinned for its model: tried after the other answering
@@ -941,8 +942,8 @@ class TinfoilBackend(Backend):
         # hosts found on a layout this version can't verify, earlier in this run, are not fetched again
         hosts_known = []
         for host in candidates:
-            if self.host_cooldown.layout(host):
-                self.new_layout[host] = f"{tfa.LAYOUT_SKIP_REASON}, earlier in this session"
+            if why := self.host_cooldown.layout(host):
+                self.new_layout[host] = f"{why}, earlier in this session"
             else:
                 hosts_known.append(host)
         # hosts that timed out or were unreachable earlier in this run go last, in a second pass of their own
@@ -1095,7 +1096,7 @@ class TinfoilBackend(Backend):
         except tfa.UnsupportedLayout as e:
             # found from the document's structure alone, before anything in it was relied on: the host is never
             # used and nothing is sent to it. Remembered for the run, so it is not fetched again
-            self.host_cooldown.note_layout(host)
+            self.host_cooldown.note_layout(host, e.reason)
             if not candidate:
                 self.new_layout[host] = e.reason
             if not (candidate and self.withdrawn.is_silent):
@@ -1237,7 +1238,9 @@ class TinfoilBackend(Backend):
             f"enclave: {v.host} (direct; the Tinfoil router is not used for inference)",
             *code,
             f"platform: {v.platform}, {v.gpus} NVIDIA GPU(s) attested via NRAS",
-            f"keys: TLS SPKI {v.tls_fingerprint[:16]}…, HPKE {v.hpke_key[:16]}…",
+            f"keys: TLS SPKI {v.tls_fingerprint[:16]}…, HPKE {v.hpke_key[:16]}…"
+            + (f"; post-quantum key attested, not used yet (sha256 {v.hpke_pq_fingerprint[:16]}…)"
+               if v.hpke_pq_fingerprint else ""),
             STRICT_TEXT,
         ]
         summary[1:1] = skipped_lines(self.unreachable) + layout_lines(self.new_layout) + [
@@ -1256,6 +1259,8 @@ class TinfoilBackend(Backend):
                                             **({"config_note": v.config_note} if v.config_note else {})}
                                            if v.layout == "config" else {}),
                                         "platform": v.platform, "gpus": v.gpus, "attested_at": self._clock(),
+                                        **({"hpke_pq_fingerprint": v.hpke_pq_fingerprint}
+                                           if v.hpke_pq_fingerprint else {}),
                                         **({"cpu": v.cpu} if getattr(v, "cpu", "") else {}),
                                         **({"gpu_model": v.gpu_model} if getattr(v, "gpu_model", "") else {}),
                                         **({"gpu_mode": v.gpu_mode} if getattr(v, "gpu_mode", "") else {}),
@@ -1450,19 +1455,10 @@ class TinfoilBackend(Backend):
         if self._was_aborted():  # checked before every send and resend, attestation included
             raise BackendError("the request was cancelled")
         with self._session_lock:
-            if self._session is None:
-                if self._model is None:
-                    raise VerificationError("attest() must succeed before chat_stream()")
-                # dropped after a failure, or retired after a dropped connection: fresh nonce first
-                reason, self._reattest_reason = self._reattest_reason or AFTER_FAILURE, None
-                self._renew(self._model, reason)
-            elif self.reattest_every_request:
+            if self.reattest_every_request and self._session is not None:
                 self.attest(self._session.model)
-            elif self._clock() - self._session.attested_at >= tfa.SESSION_TTL_SECONDS:
-                # the session is too old: a fresh nonce first, the whole chain, before this request goes out
-                # (the lock is held throughout, so a sibling's request waits too). The old session is retired,
-                # not closed, so replies siblings still receive on it run to their end; nothing new is sent on it
-                self._renew(self._session.model, AFTER_TTL)
+            else:
+                self._session_ready()
             s = self._session
             if s is None:  # attest() sets it or raises; never seen, but never sent on either
                 raise BackendError("the attested session was dropped before this request could be sent")
@@ -1473,6 +1469,27 @@ class TinfoilBackend(Backend):
                                         top_p=top_p, effort=effort)
         finally:
             self._release(s)
+
+    def _session_ready(self) -> None:
+        """With _session_lock held: attest again first when the session was dropped or has expired."""
+        if self._session is None:
+            if self._model is None:
+                raise VerificationError("attest() must succeed before chat_stream()")
+            # dropped after a failure, or retired after a dropped connection: fresh nonce first
+            reason, self._reattest_reason = self._reattest_reason or AFTER_FAILURE, None
+            self._renew(self._model, reason)
+        elif self._clock() - self._session.attested_at >= tfa.SESSION_TTL_SECONDS:
+            # the session is too old: a fresh nonce first, the whole chain, before this request goes out
+            # (the lock is held throughout, so a sibling's request waits too). The old session is retired,
+            # not closed, so replies siblings still receive on it run to their end; nothing new is sent on it
+            self._renew(self._session.model, AFTER_TTL)
+
+    def ensure_session(self) -> None:
+        """Backend.ensure_session: the attestation the next request would make first, made now."""
+        if self._was_aborted():
+            raise BackendError("the request was cancelled")
+        with self._session_lock:
+            self._session_ready()
 
     def _send_fresh(self, s: _Session, messages, **args) -> Iterator[StreamEvent]:
         """_send, sent again at once when it went out on a pooled keep-alive connection that turned out to be

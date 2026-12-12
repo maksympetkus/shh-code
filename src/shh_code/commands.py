@@ -18,6 +18,7 @@ COMMANDS: list[tuple[str, str]] = [
     ("/model", "list the models, or attest one and switch to it"),
     ("/effort", "show or set the reasoning effort"),
     ("/attest", "attest the model's enclave again now; /attest status shows each attestation"),
+    ("/agents", "list, resume or drop sub-agents that were stopped mid-task"),
     ("/compact", "replace the conversation so far with a summary"),
     ("/init", "write or improve this project's AGENTS.md"),
     ("/mode", "show the mode, or switch between chat and code"),

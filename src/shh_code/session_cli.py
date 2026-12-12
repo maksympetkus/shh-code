@@ -480,6 +480,21 @@ def show_lines(s: LoadedSession, utf8: bool = False) -> list[str]:
             out.append(f"  [{r.get('label', '?')}] {r.get('status', '?')}: {r.get('description', '')}")
             out.append(_clip(str(r.get("report", "")), 6))
         out.append("")
+    kept = getattr(s, "kept", None) or []
+    if kept:
+        out.append("Sub-agents stopped mid-task and kept for resuming (the next interactive run offers them):")
+        for k in kept:
+            msgs = k.get("messages") or []
+            last = next((str(m.get("content") or "").strip() for m in reversed(msgs)
+                         if m.get("role") == "assistant" and str(m.get("content") or "").strip()), "")
+            tools = k.get("tools_used") or []
+            out.append(f"  [{k.get('label', '?')}] {k.get('description') or ''} ({len(msgs)} messages, "
+                       f"{len(tools)} tool calls; stopped: {k.get('reason', '?')})")
+            if k.get("files_changed"):
+                out.append(_clip("  files changed: " + ", ".join(map(str, k["files_changed"])), 2))
+            if last:
+                out.append(_clip(last, 6))
+        out.append("")
     out.append("Verification audit:" if s.audits else "Verification audit: (no records)")
     out += ["  " + format_audit(a) for a in s.audits]
     return out

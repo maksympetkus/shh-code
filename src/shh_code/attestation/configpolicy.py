@@ -27,7 +27,9 @@ policy has reviewed the setting. The allowlists were built from the releases cur
 and extended on 2026-11-13 for gemma4-31b v0.0.30/v0.0.31 and deepseek-v4-1-flash v0.0.10+b200 (container
 models, read_only and memory, weights under /tinfoil/models, new pinned environment and four vLLM options; see
 MODEL_CONTAINER and docs/PRIVACY-AUDIT.md). Their deployment files are test fixtures in
-tests/fixtures/tinfoil/deployments/.
+tests/fixtures/tinfoil/deployments/. On 2026-12-12 they were extended for the registry configs glm-5-3 v0.0.16 and
+gemma4-31b v0.0.39 (tinfoilsh/inference@f1869e0, per-request worker ids: _check_caps, new pinned environment and four
+vLLM options), captured live in tests/fixtures/tinfoil/v3_snp_glm_worker_ids.json and v3_tdx_gemma_worker_ids.json.
 
 What it cannot judge: the container images are pinned by digest, but what code they hold is not inspected.
 
@@ -397,14 +399,13 @@ DENIED_CONTAINER = {
     "attested-keys": "gives a container attested keys",
     "volumes": "mounts volumes into a container",
     "privileged": "runs a privileged container",
-    "cap_add": "adds container capabilities",
     "devices": "passes devices into a container",
     "debug": "turns on debug mode for a container",
 }
 
 MODEL_TOP = {"cvm-version", "cpus", "memory", "gpus", "models", "containers", "shim"}
 MODEL_CONTAINER = {"name", "image", "runtime", "gpus", "restart", "shm_size", "env", "command", "tmpfs",
-                   "healthcheck", "models", "read_only", "memory"}
+                   "healthcheck", "models", "read_only", "memory", "user", "cap_add"}
 MODEL_ENTRY = {"name", "repo", "mpk", "schema"}
 # The container keys below follow tinfoilsh/tinfoil-config v0.1.18 (types.go, validation.go), the version
 # cvmimage v0.14.17 builds with, and cvmimage's internal/containers/containers.go, read 2026-11-13:
@@ -430,18 +431,24 @@ WEBSEARCH_TOP = {"cvm-version", "cpus", "memory", "containers", "networks", "shi
 WEBSEARCH_CONTAINER = {"name", "image", "restart", "networks", "env", "secrets"}
 WEBSEARCH_SHIM_PATHS = {"/mcp", "/health", "/metrics"}
 # The websearch server must reach Exa and the pages it fetches, so its network is open; what it may be given
-# is pinned instead. Its own credentials (Exa, Cloudflare, a Tinfoil key for the PII filter and safeguard
-# model, usage reporting and metrics) are secrets it needs to work, not access to our data; a secret beyond
-# these is refused. Its environment is pinned name for name and value for value: changing which PII enclave
-# or control plane it talks to is a change to review.
+# is pinned instead. Its own credentials (Exa, Cloudflare, a Tinfoil key for the PII filter and the
+# injection-check model, usage reporting and metrics) are secrets it needs to work, not access to our data; a
+# secret beyond these is refused. Its environment is pinned name for name and value for value: changing which
+# PII enclave or control plane it talks to is a change to review. SAFEGUARD_MODEL alone has two accepted
+# values, because releases on both may be served at once. Up to v0.5.19 it names gpt-oss-safeguard-120b,
+# asked through the chat endpoint; from v0.6.0 (internal/safeguard/prompt_injection.go, read 2026-12-11) it
+# names decision-large, asked through /v1/decisions. Both calls go over the same tinfoil-go v0.15.2 client,
+# which attests Tinfoil's model router and pins its TLS key (TransportTLS), and both carry the same text: one
+# search result's or fetched page's content, with a fixed question (or, before, a fixed system prompt); never
+# the query. Both models are Tinfoil-run models behind that router (confidential-model-router config.yml).
 WEBSEARCH_SECRETS = {"EXA_API_KEY", "CLOUDFLARE_API_TOKEN", "TINFOIL_API_KEY", "USAGE_REPORTER_SECRET",
                      "USAGE_CONTEXT_SECRET", "METRICS_API_KEY"}
-WEBSEARCH_ENV = {
-    "SAFEGUARD_MODEL": "gpt-oss-safeguard-120b",
-    "PII_ENCLAVE": "pii-filter.tinfoil.sh",
-    "PII_REPO": "tinfoilsh/confidential-pii-cpu",
-    "CONTROL_PLANE_URL": "https://api.tinfoil.sh",
-    "USAGE_REPORTER_ID": "websearch-mcp",
+WEBSEARCH_ENV: dict[str, frozenset[str]] = {
+    "SAFEGUARD_MODEL": frozenset({"gpt-oss-safeguard-120b", "decision-large"}),
+    "PII_ENCLAVE": frozenset({"pii-filter.tinfoil.sh"}),
+    "PII_REPO": frozenset({"tinfoilsh/confidential-pii-cpu"}),
+    "CONTROL_PLANE_URL": frozenset({"https://api.tinfoil.sh"}),
+    "USAGE_REPORTER_ID": frozenset({"websearch-mcp"}),
 }
 EGRESS_VALUES = {"closed", "allowlist", "open"}
 # Tinfoil's CVM image version. The current releases use 0.11.0, 0.14.6 and 0.14.13; older images may not
@@ -464,6 +471,10 @@ ENV_DENIED = [
     (re.compile(r"USAGE_STATS|USAGE_SOURCE|TELEMETRY|SENTRY|WANDB"), "changes telemetry"),
     (re.compile(r"LORA|PLUGIN|DEV_MODE"), "enables runtime LoRA, plugins or developer endpoints"),
     (re.compile(r"HF_TOKEN|ENDPOINT|_URL$|_HOST$"), "points the server at a remote service"),
+    # "shared" has vLLM's own long-lived server parse every request instead of a fresh single-use worker per
+    # request (tinfoilsh/inference@f1869e0:sidecar/workers.go:32-35); single-use is the default and the only
+    # setting reviewed, so the switch is refused whatever its value
+    (re.compile(r"^SIDECAR_REQUEST_WORKERS$"), "changes how requests are kept apart from each other"),
 ]
 # telemetry switches that are fine when they switch it off
 ENV_OFF_SWITCHES = {"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1"}
@@ -512,6 +523,32 @@ MODEL_ENV_PINNED = {
     "HOME": {"/home/model"},
     "VLLM_CONFIDENTIAL_COMPUTE": {"1"},
     "SIDECAR_REQUEST_POLICY": {"strict"},
+    # first seen in glm-5-3 v0.0.16 and gemma4-31b v0.0.39 (tinfoilsh/inference@f1869e0, "stricter workers"; read
+    # 2026-12-12). Each is held to the value those releases set:
+    #   SIDECAR_WORKER_IDS=unique: every request worker runs under a user id of its own (see _check_caps); any
+    #     other value stops the supervisor (vllm/single_use/supervisor.py:799-809, sidecar/worker_ids.go:29-52)
+    #   SINGLE_USE_SECCOMP_REFUSE_UNLISTED=1: a worker's seccomp filter also refuses every system call outside a
+    #     candidate list (vllm/single_use/confine.py:358-371); socket, connect, bind and listen are denied
+    #     whatever it says (confine.py:79-86). It only takes calls away
+    #   SIDECAR_START_LIMIT_MINUTES: how long the model server may take to answer its first health check before
+    #     the sidecar gives up (sidecar/liveness.go:58-61); 60 for glm, 30 for gemma
+    #   SIDECAR_END_PAUSE_SECONDS: how long the sidecar waits after the server ended before it lets go of the GPUs
+    #     (sidecar/end_pause.go:15-40)
+    #   SIDECAR_REGEX_CONSTRAINTS=refuse: requests carrying a regex constraint are refused (sidecar/policy/
+    #     routes.go:38,225-233); it only refuses more
+    #   SIDECAR_PROCESSOR_ARGUMENTS: the multimodal processor arguments, and their values, a request may set
+    #     (sidecar/policy/routes.go:265, sidecar/policy.go:606-611); a list that restricts, gemma's image sizes
+    #   VLLM_GRAMMAR_REPETITION_DETECTION=1: a request with a JSON schema or grammar that sets no repetition
+    #     detection of its own gets vLLM's (patterns of 3 to 20 tokens, 4 repeats) so a degenerate loop stops;
+    #     its one log line is a fixed text (vllm/patches/0002-grammar-repetition-detection.patch)
+    # None opens a path out of the enclave or logs request content
+    "SIDECAR_WORKER_IDS": {"unique"},
+    "SINGLE_USE_SECCOMP_REFUSE_UNLISTED": {"1"},
+    "SIDECAR_START_LIMIT_MINUTES": {"60", "30"},
+    "SIDECAR_END_PAUSE_SECONDS": {"60"},
+    "SIDECAR_REGEX_CONSTRAINTS": {"refuse"},
+    "SIDECAR_PROCESSOR_ARGUMENTS": {"max_soft_tokens=70,140,280,560,1120"},
+    "VLLM_GRAMMAR_REPETITION_DETECTION": {"1"},
 }
 
 # vLLM arguments. A name maps to None (a flag without a value) or to a check of its value that returns a
@@ -611,6 +648,19 @@ def _one_of(*allowed: str):
     return check
 
 
+# --reasoning-effort-map (vLLM v0.35.0 upstream, vllm-project/vllm@4cc0dd4: entrypoints/common/cli_args.py:111,540-556,
+# renderers/params.py:56-63): rewrites the reasoning effort a request names to another effort name before the chat
+# template sees it; keys and values are effort names only. Held to glm-5-3 v0.0.16's map.
+REASONING_EFFORT_MAP = {"none": "low", "minimal": "low", "medium": "high", "xhigh": "max"}
+
+
+def _effort_map(v: str) -> str | None:
+    obj, problem = _json_obj(v)
+    if obj is None:  # then problem says why
+        return problem
+    return None if obj == REASONING_EFFORT_MAP else "is not the reviewed effort map"
+
+
 def _template(v: str) -> str | None:
     ok = _WORD.match(v.replace("/", "")) and not v.startswith("/") and ".." not in v
     return None if ok else "is not a bundled template path"
@@ -638,8 +688,21 @@ VLLM_ARGS: dict = {
     "--mm-encoder-tp-mode": _word,
     "--dtype": _word,
     "--quantization": _word,
-    # weights come from the measured model pack (--model); the streamer only reads that local path
-    "--load-format": _one_of("runai_streamer", "auto", "safetensors"),
+    # weights come from the measured model pack (--model); the streamer only reads that local path. fastsafetensors
+    # (gemma4-31b v0.0.39) is an upstream vLLM v0.35.0 format (vllm-project/vllm@4cc0dd4:
+    # vllm/model_executor/model_loader/__init__.py:40,57, default_loader.py:192-197,347-351,
+    # weight_utils.py:1275-1345): the default loader reads the same local *.safetensors files into GPU memory,
+    # through GPUDirect Storage where it can; weights only, never a request
+    "--load-format": _one_of("runai_streamer", "auto", "safetensors", "fastsafetensors"),
+    # glm-5-3 v0.0.16. Expert-parallel MoE exchange with all-gather and reduce-scatter collectives between the
+    # enclave's own GPUs (vllm-project/vllm@4cc0dd4:vllm/config/parallel.py:53-72). The other backends (mori,
+    # nixl_ep, mooncake_ep, the DeepEP and FlashInfer ones...) can move activations over RDMA or another transport
+    # and stay refused
+    "--all2all-backend": _one_of("allgather_reducescatter"),
+    # glm-5-3 v0.0.16. Reads the checkpoint files into the OS page cache before the workers load them
+    # (vllm-project/vllm@4cc0dd4:vllm/config/load.py:64-85); weights only
+    "--safetensors-load-strategy": _one_of("prefetch"),
+    "--reasoning-effort-map": _effort_map,
     "--compilation-config": _json,
     "--hf-overrides": _json,
     "--engram-config": _json,
@@ -874,6 +937,75 @@ def _check_read_only(c: dict) -> None:
     raise UnknownSetting(f"sets read_only to {str(c['read_only'])[:40]!r}, not true or false")
 
 
+# Who the model container runs as, and with which capabilities.
+#   user     absent (the image's user), 65534:65534 (nobody; the registry configs up to glm-5-3 v0.0.15), or root
+#            (0:0 or root) only together with the per-request worker ids below. Anything else is unreviewed.
+#   cap_add  only exactly SETUID, SETGID and KILL, and only for per-request worker ids (glm-5-3 v0.0.16, gemma4-31b
+#            v0.0.39; tinfoilsh/inference@f1869e0). The container then starts as root so that its supervisor can
+#            give each request worker a user id of its own (vllm/single_use/ids.py:16-26): a worker sets its
+#            groups, group and user to that id and checks that its permitted capability set is empty before it
+#            touches a request (ids.py:106-119); KILL is for ending workers that run under those other ids
+#            (vllm/single_use/supervisor.py:441,530,537). The sidecar runs the engine as the owner of $HOME and
+#            refuses a root owner (sidecar/worker_ids.go:29-52), so /home/model must be a tmpfs owned by
+#            65534:65534. Tinfoil's runtime drops every other capability (CapDrop ALL, CapAdd only what the config
+#            lists, no-new-privileges: tinfoilsh/cvmimage@a62cc18 (v0.15.8):tinfoil/internal/containers/
+#            containers.go:518-521), which is why the CVM image must be 0.15.8 or newer for cap_add to pass.
+#            Isolation between requests is what these capabilities buy; they open no network and no path out.
+CAPS_FOR_WORKER_IDS = frozenset({"SETUID", "SETGID", "KILL"})
+CAPS_MIN_CVM = (0, 15, 8)
+NOBODY = "65534:65534"
+ROOT_USERS = {"0:0", "root"}
+MODEL_HOME = "/home/model"
+
+
+def _tmpfs_owner(options: str) -> tuple[str | None, str | None]:
+    """(uid, gid) a tmpfs mount's options set, each None when absent; a repeated one is refused."""
+    found: dict[str, str] = {}
+    for opt in options.split(","):
+        key, eq, value = opt.strip().partition("=")
+        if key in ("uid", "gid") and eq:
+            if key in found:
+                raise ValueError(f"sets the tmpfs {key} twice")
+            found[key] = value
+    return found.get("uid"), found.get("gid")
+
+
+def _check_caps(c: dict, env: dict[str, str], cvm: str) -> None:
+    user = c.get("user")
+    if user is not None and user != NOBODY and user not in ROOT_USERS:
+        raise UnknownSetting(f"runs a container as the user {str(user)[:40]!r}, not 65534:65534 (nobody) or root")
+    if "cap_add" not in c:
+        if user in ROOT_USERS:
+            raise ValueError("runs the container as root without per-request worker ids (no cap_add with "
+                             "SIDECAR_WORKER_IDS=unique)")
+        return
+    caps = _str_list(c["cap_add"], "capability list")
+    if len(set(caps)) != len(caps) or set(caps) != CAPS_FOR_WORKER_IDS:
+        extra, missing = sorted(set(caps) - CAPS_FOR_WORKER_IDS), sorted(CAPS_FOR_WORKER_IDS - set(caps))
+        raise ValueError(f"adds the container capabilities {caps!r}; only exactly SETUID, SETGID and KILL (for "
+                         f"per-request worker ids) are accepted"
+                         + (f" (extra: {', '.join(x[:30] for x in extra)})" if extra else "")
+                         + (f" (missing: {', '.join(missing)})" if missing else "")
+                         + (" (repeated)" if len(set(caps)) != len(caps) else ""))
+    if env.get("SIDECAR_WORKER_IDS") != "unique":
+        raise ValueError("adds SETUID, SETGID and KILL without SIDECAR_WORKER_IDS=unique (they are accepted only to "
+                         "give each request worker a user id of its own)")
+    if user == NOBODY:
+        raise ValueError("adds capabilities to a container that runs as 65534:65534 (the supervisor must start as "
+                         "root to hand out worker ids)")
+    if env.get("HOME") != MODEL_HOME:
+        raise ValueError(f"adds capabilities without HOME={MODEL_HOME} (the engine runs as the owner of HOME)")
+    tmpfs = c.get("tmpfs")
+    options = tmpfs.get(MODEL_HOME) if isinstance(tmpfs, dict) else None
+    if not isinstance(options, str) or _tmpfs_owner(options) != ("65534", "65534"):
+        raise ValueError(f"adds capabilities but {MODEL_HOME} is not a tmpfs owned by 65534:65534 (the engine and "
+                         "the sidecar run as its owner)")
+    m = _CVM_VERSION_RE.match(cvm)
+    if m is None or tuple(int(g) for g in m.groups()) < CAPS_MIN_CVM:
+        raise ValueError(f"adds capabilities on the CVM image {cvm[:20]}, older than "
+                         f"{'.'.join(map(str, CAPS_MIN_CVM))} (the oldest whose capability drop has been reviewed)")
+
+
 def _check_model_config(cfg: dict) -> None:
     _keys(cfg, MODEL_TOP, DENIED_TOP, "top-level")
     _check_cvm_version(cfg)
@@ -907,7 +1039,9 @@ def _check_model_config(cfg: dict) -> None:
     if "memory" in c and not (isinstance(c["memory"], str) and MEMORY_RE.match(c["memory"])):
         raise UnknownSetting(f"sets a container memory limit {str(c['memory'])[:40]!r} in a form this policy "
                              "does not know")
-    check_model_env(_env(c.get("env")))
+    env = _env(c.get("env"))
+    check_model_env(env)
+    _check_caps(c, env, cfg["cvm-version"])
     check_vllm_args(c.get("command"), Weights(roots, mounted))
     hc = c.get("healthcheck")
     if hc is not None:
@@ -932,6 +1066,11 @@ def _check_websearch_config(cfg: dict) -> None:
     if not isinstance(containers, list) or len(containers) != 1:
         raise ValueError("does not run exactly one container (an added sidecar would see the traffic)")
     c = containers[0]
+    if "user" in c:  # the registry layout's nobody only: it can only take privileges away
+        if c["user"] != NOBODY:
+            raise UnknownSetting(f"runs the websearch container as the user {str(c['user'])[:40]!r}, not "
+                                 "65534:65534 (nobody)")
+        c = {k: v for k, v in c.items() if k != "user"}
     _keys(c, WEBSEARCH_CONTAINER, DENIED_CONTAINER, "container")
     _check_image(c)
     if not c["image"].startswith("ghcr.io/tinfoilsh/confidential-websearch@"):
@@ -943,8 +1082,8 @@ def _check_websearch_config(cfg: dict) -> None:
     if secrets - WEBSEARCH_SECRETS:
         raise ValueError(f"provisions new secrets {sorted(secrets - WEBSEARCH_SECRETS)}")
     env = _env(c.get("env"))
-    if env != WEBSEARCH_ENV:
-        changed = sorted(k for k in set(env) | set(WEBSEARCH_ENV) if env.get(k) != WEBSEARCH_ENV.get(k))
+    changed = sorted(k for k in set(env) | set(WEBSEARCH_ENV) if env.get(k) not in WEBSEARCH_ENV.get(k, ()))
+    if changed:
         raise ValueError(f"changes the websearch server's environment ({', '.join(changed)[:200]})")
     _check_shim(cfg.get("shim"), WEBSEARCH_SHIM_PATHS, "/mcp", WEBSEARCH_UPSTREAM_PORT)
 
@@ -1030,12 +1169,12 @@ def check_deployment(predicate: dict, *, repo: str, tag: str, profile: str) -> s
 #   cvm-version  <X.Y.Z>[+variant]@sha256:<manifest digest>, the runtime the registry endorses with the config;
 #                its X.Y.Z is held to the same minimum as before
 #   provenance   per container, checked against Sigstore by configlayout.verify_containers; no runtime effect
-#   user         per container: only 65534:65534 (nobody), which can only take privileges away
+#   user         per container: checked by the profile (_check_caps for models: nobody, or root only with
+#                per-request worker ids; the websearch profile: nobody only)
 #   drain_connections  shim: true or false, whether the shim lets open requests finish on shutdown
 #   a leading positional argument naming the model (vLLM's `serve <model>`), read as --model and held to the
 #                same measured-model-pack rule; a --model as well is refused
 V3_SECURITY = {"include-config-in-attestation": "true"}
-V3_USER = "65534:65534"
 _V3_CVM_RE = re.compile(r"^((0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3}))(\+[0-9a-z-]{1,40})?"
                         r"@sha256:[0-9a-f]{64}$")
 
@@ -1072,9 +1211,6 @@ def _v3_to_profile(config: dict) -> dict:
             if not isinstance(c, dict):
                 continue
             c.pop("provenance", None)
-            if "user" in c:
-                if c.pop("user") != V3_USER:
-                    raise UnknownSetting("runs a container as a user other than 65534:65534 (nobody)")
             cmd = c.get("command")
             if isinstance(cmd, list) and cmd and isinstance(cmd[0], str) and not cmd[0].startswith("--"):
                 if any(isinstance(t, str) and t.replace("_", "-").partition("=")[0] == "--model" for t in cmd):

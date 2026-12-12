@@ -112,6 +112,8 @@ CURRENT = {
     "confidential-gemma4-31b-v0.0.30.json": "vllm",
     "confidential-gemma4-31b-v0.0.31.json": "vllm",
     "confidential-deepseek-v4-1-flash-v0.0.10+b200.json": "vllm",
+    # its injection check moved from gpt-oss-safeguard-120b to decision-large (SAFEGUARD_MODEL)
+    "confidential-websearch-v0.6.0.json": "websearch",
 }
 
 
@@ -316,6 +318,62 @@ def test_websearch_extra_shim_path():
     ws_refused(after("  paths:\n", "    - /debug/pprof\n"), "exposes extra shim paths")
 
 
+# SAFEGUARD_MODEL may name either injection-check model; every other environment value stays pinned
+
+def ws_release(name, edit=None):
+    """The signed deployment of a real websearch release, its config optionally edited and rehashed."""
+    deployment = json.loads((DEPLOYMENTS / name).read_bytes())
+    if edit:
+        text = base64.b64decode(deployment["config"]).decode()
+        new = edit(text)
+        assert new != text, "the edit did not apply"
+        deployment["config"] = base64.b64encode(new.encode()).decode()
+        deployment["cmdline"] = re.sub(r"tinfoil-config-hash=[0-9a-f]{64}",
+                                       "tinfoil-config-hash=" + hashlib.sha256(new.encode()).hexdigest(),
+                                       deployment["cmdline"])
+    return cp.check_deployment(deployment, repo=cp.WEBSEARCH_REPO, tag="v", profile="websearch")
+
+
+V060 = "confidential-websearch-v0.6.0.json"
+V0513 = "confidential-websearch-v0.5.13.json"
+
+
+def test_websearch_safeguard_model_values():
+    assert '- SAFEGUARD_MODEL: "decision-large"' in base64.b64decode(
+        json.loads((DEPLOYMENTS / V060).read_bytes())["config"]).decode()
+    assert "bound to the measured kernel command line" in ws_release(V060)
+    assert "bound to the measured kernel command line" in ws_release(V0513)
+    # either value passes on either release
+    ws_release(V060, lambda t: t.replace('"decision-large"', '"gpt-oss-safeguard-120b"'))
+    ws_release(V0513, lambda t: t.replace('"gpt-oss-safeguard-120b"', '"decision-large"'))
+
+
+@pytest.mark.parametrize("value", ["decision-small", "decision-medium", "gpt-oss-120b", "Decision-Large",
+                                   "decision-large ", "", "https://decide.example.com"])
+def test_websearch_other_safeguard_model_is_refused(value):
+    with pytest.raises(ValueError, match=r"environment \(SAFEGUARD_MODEL\)"):
+        ws_release(V060, lambda t: t.replace('"decision-large"', json.dumps(value)))
+
+
+def test_websearch_other_safeguard_model_is_refused_in_the_attestation():
+    ws_refused(lambda t: t.replace("gpt-oss-safeguard-120b", "decision-small"), "SAFEGUARD_MODEL")
+
+
+@pytest.mark.parametrize("edit, name", [
+    (lambda t: t.replace("https://api.tinfoil.sh", "https://api.example.com"), "CONTROL_PLANE_URL"),
+    (lambda t: t.replace("tinfoilsh/confidential-pii-cpu", "tinfoilsh/other-pii"), "PII_REPO"),
+    (lambda t: t.replace("pii-filter.tinfoil.sh", "pii.example.com"), "PII_ENCLAVE"),
+    (lambda t: t.replace('USAGE_REPORTER_ID: "websearch-mcp"', 'USAGE_REPORTER_ID: "other"'), "USAGE_REPORTER_ID"),
+    (lambda t: re.sub(r"\n *- USAGE_REPORTER_ID: [^\n]*", "", t), "USAGE_REPORTER_ID"),
+    (lambda t: re.sub(r"\n *- SAFEGUARD_MODEL: [^\n]*", "", t), "SAFEGUARD_MODEL"),
+    (lambda t: t.replace('      - PII_ENCLAVE:', '      - ENABLE_PII_CHECK: "false"\n      - PII_ENCLAVE:'),
+     "ENABLE_PII_CHECK"),
+])
+def test_websearch_other_env_changes_are_still_refused(edit, name):
+    with pytest.raises(ValueError, match=rf"environment \({name}\)"):
+        ws_release(V060, edit)
+
+
 # --- attestation-level changes ------------------------------------------------------------------
 
 def test_measurement_change():
@@ -395,7 +453,7 @@ def test_hpke_key_format_change():
     cm = json.loads(base64.b64decode(doc["crypto_material"]))
     next(i for i in cm["items"] if i["id"] == "hpke")["format"] = "https://tinfoil.sh/key/x25519-hpke/v2"
     ta.rebind_tdx(doc, nonce, cm=json.dumps(cm).encode())
-    expect_fail(doc, nonce, DEEPSEEK, services(doc), "attested keys", "unexpected key formats")
+    expect_fail(doc, nonce, DEEPSEEK, services(doc), "attested keys", "unexpected HPKE key format")
 
 
 @pytest.mark.parametrize("ids, text", [(("999", tfa.TINFOIL_OWNER_ID), "repository ID"),

@@ -884,7 +884,7 @@ def test_dcap_chain_certificate_past_its_not_after_rejected(quote, pcs, monkeypa
 # --- NVIDIA NRAS --------------------------------------------------------------------
 
 def _nras_client(body, jwks=None):
-    r = Router().on("POST", "nras.attestation.nvidia.com/v3/attest/gpu", httpx.Response(200, text=body))
+    r = Router().on("POST", "nras.attestation.nvidia.com/v4/attest/gpu", httpx.Response(200, text=body))
     r.on("GET", "nras.attestation.nvidia.com/.well-known/jwks.json", httpx.Response(200, json=jwks or load("nras_jwks.json")))
     return r.client()
 
